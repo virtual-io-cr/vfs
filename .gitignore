@@ -1,0 +1,15 @@
+/docs/
+/lib/
+/bin/
+/.shards/
+*.dwarf
+
+# Libraries don't need dependency lock
+# Dependencies will be locked in applications that use them
+/shard.lock
+
+# Environment variables (may contain credentials)
+.env
+
+# Benchmark test data (auto-generated)
+/benchmark/test_data/

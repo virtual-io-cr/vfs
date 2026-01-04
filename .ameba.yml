@@ -1,0 +1,13 @@
+# Ameba configuration for VFS project
+
+# Disable NotNil rule - it's often necessary in production code
+# when we know a value can't be nil but the compiler can't prove it
+Lint/NotNil:
+  Enabled: true
+
+# Allow slightly higher cyclomatic complexity for complex methods
+# like file I/O handling and overlay filesystem operations
+Metrics/CyclomaticComplexity:
+  MaxComplexity: 20
+  Excluded:
+    - spec/**/*

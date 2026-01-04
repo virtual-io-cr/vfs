@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Start MinIO
+      run: |
+        docker run -d --name minio \
+          -p 9000:9000 \
+          -e MINIO_ROOT_USER=minioadmin \
+          -e MINIO_ROOT_PASSWORD=minioadmin \
+          minio/minio server /data
+
+        # Wait for MinIO to be ready
+        for i in {1..30}; do
+          if curl -sf http://localhost:9000/minio/health/live; then
+            echo "MinIO is ready"
+            break
+          fi
+          echo "Waiting for MinIO... ($i/30)"
+          sleep 1
+        done
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Install dependencies
+      run: shards install
+
+    - name: Setup MinIO test bucket
+      run: |
+        # Install MinIO client
+        curl -O https://dl.min.io/client/mc/release/linux-amd64/mc
+        chmod +x mc
+
+        # Configure MinIO client
+        ./mc alias set minio http://localhost:9000 minioadmin minioadmin
+
+        # Create test bucket
+        ./mc mb minio/vfs-test || true
+
+    - name: Run specs
+      env:
+        VFS_S3_TEST_BUCKET: vfs-test
+        VFS_S3_ENDPOINT: http://localhost:9000
+        AWS_ACCESS_KEY_ID: minioadmin
+        AWS_SECRET_ACCESS_KEY: minioadmin
+        AWS_REGION: us-east-1
+      run: crystal spec -v
+
+    - name: Check formatting
+      run: crystal tool format --check
+
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Install dependencies
+      run: shards install
+
+    - name: Check formatting
+      run: crystal tool format --check
+
+    - name: Run Ameba
+      uses: docker://ghcr.io/crystal-ameba/ameba

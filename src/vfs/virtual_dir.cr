@@ -1,0 +1,112 @@
+module VFS
+  # VirtualDir wraps a directory handle and provides Dir instance methods.
+  # Includes Enumerable and Iterable for directory entry iteration.
+  class VirtualDir
+    include Enumerable(String)
+    include Iterable(String)
+
+    @path : String
+    @dir_proxy : DirProxy
+    @entries : Array(String)?
+    @pos : Int32 = 0
+    @closed : Bool = false
+
+    def initialize(@path : String, @dir_proxy : DirProxy)
+    end
+
+    getter path : String
+
+    # Get all entries (cached)
+    @[Logit::Log(log_return: false)]
+    def entries : Array(String)
+      @entries ||= @dir_proxy.entries(@path)
+    end
+
+    # Get entries without "." and ".."
+    @[Logit::Log(log_return: false)]
+    def children : Array(String)
+      @dir_proxy.children(@path)
+    end
+
+    # Read next entry
+    def read : String?
+      ents = entries
+      return nil if @pos >= ents.size
+      entry = ents[@pos]
+      @pos += 1
+      entry
+    end
+
+    # Reset position to beginning
+    def rewind : self
+      @pos = 0
+      self
+    end
+
+    # Get current position in directory stream
+    def pos : Int32
+      @pos
+    end
+
+    # Set position in directory stream
+    def pos=(value : Int32) : Int32
+      @pos = value.clamp(0, entries.size)
+      @pos
+    end
+
+    # Alias for pos (matches Crystal Dir API)
+    def tell : Int32
+      @pos
+    end
+
+    # Close the directory (no-op for VFS, but matches Dir API)
+    def close : Nil
+      @closed = true
+    end
+
+    # Check if directory is closed
+    def closed? : Bool
+      @closed
+    end
+
+    # Get directory metadata
+    def info : VFS::FileInfo
+      @dir_proxy.info(@path)
+    end
+
+    # Iterate over all entries
+    def each(& : String ->) : Nil
+      entries.each { |entry| yield entry }
+    end
+
+    # Return iterator for entries
+    def each : Iterator(String)
+      entries.each
+    end
+
+    # Iterate over children (without "." and "..")
+    def each_child(& : String ->) : Nil
+      children.each { |entry| yield entry }
+    end
+
+    # Return iterator for children
+    def each_child : Iterator(String)
+      children.each
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<VFS::VirtualDir:" << @path << '>'
+    end
+
+    def to_s(io : IO) : Nil
+      io << "#<VFS::VirtualDir:" << @path << '>'
+    end
+
+    def pretty_print(pp : PrettyPrint) : Nil
+      pp.text("#<VFS::VirtualDir:")
+      pp.text(@path)
+      pp.text(" (closed)") if closed?
+      pp.text(">")
+    end
+  end
+end

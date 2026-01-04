@@ -1,0 +1,31 @@
+name: vfs
+version: 0.1.0
+
+description: |
+  Virtual filesystem utilities for Crystal, providing a common interface for
+  working with local and (optionally) remote or in-memory filesystem backends.
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+license: MIT
+
+crystal: '>= 1.18.2'
+
+repository: https://github.com/Sequins-dev/crystal-vfs
+
+documentation: https://github.com/Sequins-dev/crystal-vfs#readme
+
+dependencies:
+  logit:
+    github: watzon/logit
+
+keywords:
+  - filesystem
+  - vfs
+  - virtual-fs
+
+# Uncomment when the project provides a CLI executable.
+# targets:
+#   vfs:
+#     main: src/vfs/cli.cr
