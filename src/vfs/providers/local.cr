@@ -273,7 +273,7 @@ module VFS
             unless inside_root?(real, root)
               raise File::AccessDeniedError.new("Path escapes root jail via symlink", file: str)
             end
-            return real
+            real
           rescue File::NotFoundError
             # Broken symlink at candidate: verify parent and symlink target stay in root
             verify_ancestors_in_root!(::File.dirname(candidate), root, str)
@@ -281,17 +281,17 @@ module VFS
               target = ::File.readlink(candidate)
               validate_symlink_target_in_root!(target, candidate, root)
             end
-            return candidate
+            candidate
           end
         else
           verify_ancestors_in_root!(::File.dirname(candidate), root, str)
-          return candidate
+          candidate
         end
       else
         if candidate != root
           verify_ancestors_in_root!(::File.dirname(candidate), root, str)
         end
-        return candidate
+        candidate
       end
     end
 

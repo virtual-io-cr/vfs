@@ -204,7 +204,7 @@ module VFS
 
       def write(slice : Bytes) : Nil
         raise IO::Error.new("Closed stream") if @closed.get
-        if (max_f = @provider.max_file_size)
+        if max_f = @provider.max_file_size
           projected = Math.max(@buffer.size.to_i64, @buffer.pos.to_i64 + slice.size.to_i64)
           if projected > max_f
             raise IO::Error.new("File size quota exceeded (max #{max_f} bytes)")

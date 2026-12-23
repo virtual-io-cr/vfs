@@ -99,7 +99,7 @@ module VFS
 
         permissions = parse_permissions(response.headers["x-amz-meta-vfs-permissions"]?)
 
-        return VFS::FileInfo.new(
+        VFS::FileInfo.new(
           type: File::Type::File,
           permissions: permissions,
           size: size,
@@ -112,7 +112,7 @@ module VFS
       elsif response.status_code == 404
         # Fall back to checking if it's a virtual directory prefix
         return dir_file_info(key) if directory?(key)
-        return nil
+        nil
       else
         raise File::Error.new("S3 HEAD failed (#{response.status_code}): #{@client.extract_s3_error(response)}", file: path.to_s)
       end
@@ -316,7 +316,7 @@ module VFS
 
         is_truncated = doc.xpath_node("//*[local-name()='IsTruncated']").try(&.text) == "true"
         next_token = doc.xpath_node("//*[local-name()='NextContinuationToken']").try(&.text)
-        break unless is_truncated && next_token && !next_token.empty?
+        break if !is_truncated || next_token.nil? || next_token.empty?
         continuation_token = next_token
       end
 
@@ -390,7 +390,7 @@ module VFS
 
         is_truncated = doc.xpath_node("//*[local-name()='IsTruncated']").try(&.text) == "true"
         next_token = doc.xpath_node("//*[local-name()='NextContinuationToken']").try(&.text)
-        break unless is_truncated && next_token && !next_token.empty?
+        break if !is_truncated || next_token.nil? || next_token.empty?
         continuation_token = next_token
       end
 

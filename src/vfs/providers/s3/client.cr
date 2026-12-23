@@ -431,9 +431,9 @@ module VFS::S3
               fresh.close rescue nil
             end
             return response
-          rescue retry_ex
+          rescue error
             fresh.close rescue nil
-            raise retry_ex
+            raise error
           end
         end
         raise ex

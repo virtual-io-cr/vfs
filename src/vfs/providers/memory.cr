@@ -263,28 +263,32 @@ module VFS
           prefix = "#{old_key}/"
 
           # Move directories
-          dirs_to_move = @dirs.select { |d| d == old_key || d.starts_with?(prefix) }
-          dirs_to_move.each do |d|
-            new_d = d == old_key ? new_key : "#{new_key}#{d[old_key.size..]}"
-            @dirs.delete(d)
-            @dirs.add(new_d)
-            if children_set = @dir_children.delete(d)
-              @dir_children[new_d] = children_set
+          dirs_to_move = @dirs.select { |dir| dir == old_key || dir.starts_with?(prefix) }
+          dirs_to_move.each do |dir|
+            new_dir = dir == old_key ? new_key : "#{new_key}#{dir[old_key.size..]}"
+            @dirs.delete(dir)
+            @dirs.add(new_dir)
+            if children_set = @dir_children.delete(dir)
+              @dir_children[new_dir] = children_set
             end
           end
 
           # Move files under directory
           files_to_move = @file_inodes.keys.select(&.starts_with?(prefix))
-          files_to_move.each do |f|
-            new_f = "#{new_key}#{f[old_key.size..]}"
-            @file_inodes[new_f] = @file_inodes.delete(f).not_nil!
+          files_to_move.each do |file_path|
+            new_file = "#{new_key}#{file_path[old_key.size..]}"
+            if inode = @file_inodes.delete(file_path)
+              @file_inodes[new_file] = inode
+            end
           end
 
           # Move symlinks under directory
           symlinks_to_move = @symlinks.keys.select(&.starts_with?(prefix))
-          symlinks_to_move.each do |s|
-            new_s = "#{new_key}#{s[old_key.size..]}"
-            @symlinks[new_s] = @symlinks.delete(s).not_nil!
+          symlinks_to_move.each do |symlink_path|
+            new_symlink = "#{new_key}#{symlink_path[old_key.size..]}"
+            if target = @symlinks.delete(symlink_path)
+              @symlinks[new_symlink] = target
+            end
           end
 
           remove_from_parent_unlocked(old_key)

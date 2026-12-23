@@ -51,22 +51,22 @@ describe VFS::MemoryProvider do
   describe "binary modes, read-only isolation, seek, flush, and truncate" do
     it "supports binary mode flags (rb, wb, ab, r+b, w+b, a+b)" do
       vfs = VFS.memory
-      vfs.file.open("/bin.dat", "wb") { |f| f.write(Bytes[0, 1, 2, 3]) }
-      vfs.file.open("/bin.dat", "ab") { |f| f.write(Bytes[4, 5]) }
+      vfs.file.open("/bin.dat", "wb", &.write(Bytes[0, 1, 2, 3]))
+      vfs.file.open("/bin.dat", "ab", &.write(Bytes[4, 5]))
 
-      vfs.file.open("/bin.dat", "rb") do |f|
+      vfs.file.open("/bin.dat", "rb") do |file|
         buf = Bytes.new(6)
-        f.read_fully(buf)
+        file.read_fully(buf)
         buf.should eq(Bytes[0, 1, 2, 3, 4, 5])
       end
 
-      vfs.file.open("/bin.dat", "r+b") do |f|
-        f.seek(2)
-        f.write(Bytes[99])
-        f.rewind
-        f.pos.should eq(0)
+      vfs.file.open("/bin.dat", "r+b") do |file|
+        file.seek(2)
+        file.write(Bytes[99])
+        file.rewind
+        file.pos.should eq(0)
         buf = Bytes.new(6)
-        f.read_fully(buf)
+        file.read_fully(buf)
         buf.should eq(Bytes[0, 1, 99, 3, 4, 5])
       end
     end
@@ -151,20 +151,20 @@ describe VFS::MemoryProvider do
       vfs = VFS.memory
       done = Channel(Nil).new
 
-      8.times do |w|
+      8.times do |writer_idx|
         spawn do
           20.times do |i|
-            vfs.file.write("/file_#{w}_#{i}.txt", "val_#{w}_#{i}")
+            vfs.file.write("/file_#{writer_idx}_#{i}.txt", "val_#{writer_idx}_#{i}")
           end
           done.send(nil)
         end
       end
 
-      8.times do |r|
+      8.times do |reader_idx|
         spawn do
           20.times do |i|
             vfs.dir.children("/")
-            vfs.file.info?("/file_#{r}_#{i}.txt")
+            vfs.file.info?("/file_#{reader_idx}_#{i}.txt")
           end
           done.send(nil)
         end
@@ -212,14 +212,16 @@ describe VFS::MemoryProvider do
       spawn do
         VFS::Context.with_vfs(fs1) do
           Fiber.yield
-          ch.send({1, VFS::Context.current_vfs?.not_nil!.file.read("/who.txt")})
+          current = VFS::Context.current_vfs? || raise "expected current_vfs"
+          ch.send({1, current.file.read("/who.txt")})
         end
       end
 
       spawn do
         VFS::Context.with_vfs(fs2) do
           Fiber.yield
-          ch.send({2, VFS::Context.current_vfs?.not_nil!.file.read("/who.txt")})
+          current = VFS::Context.current_vfs? || raise "expected current_vfs"
+          ch.send({2, current.file.read("/who.txt")})
         end
       end
 

@@ -90,17 +90,17 @@ module VFS
         IO::Memory.new(data)
       when .gzip?
         io = IO::Memory.new
-        Compress::Gzip::Reader.open(IO::Memory.new(data)) { |r| copy_bounded(r, io, max_size) }
+        Compress::Gzip::Reader.open(IO::Memory.new(data)) { |reader| copy_bounded(reader, io, max_size) }
         io.rewind
         io
       when .zlib?
         io = IO::Memory.new
-        Compress::Zlib::Reader.open(IO::Memory.new(data)) { |r| copy_bounded(r, io, max_size) }
+        Compress::Zlib::Reader.open(IO::Memory.new(data)) { |reader| copy_bounded(reader, io, max_size) }
         io.rewind
         io
       when .deflate?
         io = IO::Memory.new
-        Compress::Deflate::Reader.open(IO::Memory.new(data)) { |r| copy_bounded(r, io, max_size) }
+        Compress::Deflate::Reader.open(IO::Memory.new(data)) { |reader| copy_bounded(reader, io, max_size) }
         io.rewind
         io
       else
