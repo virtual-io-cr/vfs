@@ -1,3 +1,5 @@
+require "sync/rw_lock"
+
 module VFS
   # Context mixin replaces File and Dir in the including scope with VFS-backed versions.
   # This allows existing code using Crystal's File and Dir to work unchanged.
@@ -26,12 +28,40 @@ module VFS
   # File.write("test.txt", "data") # Uses VFS, not ::File
   # ```
   module Context
+    @@_fiber_vfs_lock = Sync::RWLock.new
+    @@_fiber_vfs = {} of UInt64 => VFS::FileSystem
+
+    def self.current_vfs? : VFS::FileSystem?
+      @@_fiber_vfs_lock.read { @@_fiber_vfs[Fiber.current.object_id]? }
+    end
+
+    # Fiber-local VFS override for scoped execution without cross-fiber races
+    def self.with_vfs(fs : VFS::FileSystem, &)
+      fid = Fiber.current.object_id
+      previous = @@_fiber_vfs_lock.write do
+        prev = @@_fiber_vfs[fid]?
+        @@_fiber_vfs[fid] = fs
+        prev
+      end
+      begin
+        yield
+      ensure
+        @@_fiber_vfs_lock.write do
+          if previous
+            @@_fiber_vfs[fid] = previous
+          else
+            @@_fiber_vfs.delete(fid)
+          end
+        end
+      end
+    end
+
     macro included
       # Default to local filesystem to preserve normal File/Dir behavior
       @@_vfs : VFS::FileSystem?
 
       def self.vfs : VFS::FileSystem
-        @@_vfs ||= VFS.local
+        VFS::Context.current_vfs? || (@@_vfs ||= VFS.local)
       end
 
       def self.vfs=(fs : VFS::FileSystem)

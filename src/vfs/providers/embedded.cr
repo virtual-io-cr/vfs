@@ -21,13 +21,18 @@ module VFS
 
     @zip_provider : ZipProvider
 
-    def initialize
+    def initialize(max_file_size : Int64? = nil, max_total_bytes : Int64? = nil)
       exe_path = Process.executable_path
       raise "Cannot determine executable path" unless exe_path
 
       zip_provider : ZipProvider? = nil
 
       ::File.open(exe_path, "r") do |file|
+        file_size = file.size
+        if file_size < TRAILER_SIZE
+          raise "No embedded data found (binary smaller than trailer)"
+        end
+
         # Read 16-byte trailer from end of file
         file.seek(-TRAILER_SIZE, IO::Seek::End)
 
@@ -47,46 +52,75 @@ module VFS
           raise "Unsupported embedded version: #{version}"
         end
 
-        # Read offset (8 bytes, little-endian)
+        # Read offset (8 bytes, little-endian) and validate bounds before allocating
         offset = file.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+        max_offset = file_size - TRAILER_SIZE
+        if offset < 0 || offset > max_offset
+          raise IO::Error.new("Invalid embedded data offset: #{offset} (file size: #{file_size})")
+        end
 
-        # Read embedded data
+        data_size = max_offset - offset
+        if max_total_bytes && data_size > max_total_bytes
+          raise IO::Error.new("Embedded data exceeds max_total_bytes (#{max_total_bytes} bytes)")
+        end
+
         file.seek(offset, IO::Seek::Set)
-        data_size = file.size - offset - TRAILER_SIZE
         embedded_data = Bytes.new(data_size)
         file.read_fully(embedded_data)
 
-        # Decompress based on compression method
-        zip_io = decompress(embedded_data, compression)
-        zip_provider = ZipProvider.new(zip_io, readonly: true)
+        # Decompress with bounded size check
+        zip_io = decompress(embedded_data, compression, max_total_bytes || max_file_size)
+        zip_provider = ZipProvider.new(
+          zip_io,
+          readonly: true,
+          max_file_size: max_file_size,
+          max_total_bytes: max_total_bytes,
+        )
       end
 
-      # Must be set at this point, or an exception was raised above
       @zip_provider = zip_provider || raise "Failed to initialize embedded provider"
     end
 
-    private def decompress(data : Bytes, compression : Compression) : IO
+    private def decompress(data : Bytes, compression : Compression, max_size : Int64?) : IO
       case compression
       when .none?
+        if max_size && data.size.to_i64 > max_size
+          raise IO::Error.new("Embedded data exceeds max size (#{max_size} bytes)")
+        end
         IO::Memory.new(data)
       when .gzip?
         io = IO::Memory.new
-        Compress::Gzip::Reader.open(IO::Memory.new(data)) { |gzip_reader| IO.copy(gzip_reader, io) }
+        Compress::Gzip::Reader.open(IO::Memory.new(data)) { |r| copy_bounded(r, io, max_size) }
         io.rewind
         io
       when .zlib?
         io = IO::Memory.new
-        Compress::Zlib::Reader.open(IO::Memory.new(data)) { |zlib_reader| IO.copy(zlib_reader, io) }
+        Compress::Zlib::Reader.open(IO::Memory.new(data)) { |r| copy_bounded(r, io, max_size) }
         io.rewind
         io
       when .deflate?
         io = IO::Memory.new
-        Compress::Deflate::Reader.open(IO::Memory.new(data)) { |deflate_reader| IO.copy(deflate_reader, io) }
+        Compress::Deflate::Reader.open(IO::Memory.new(data)) { |r| copy_bounded(r, io, max_size) }
         io.rewind
         io
       else
         raise "Unknown compression method: #{compression}"
       end
+    end
+
+    private def copy_bounded(src : IO, dst : IO, limit : Int64?) : Int64
+      buf = Bytes.new(8192)
+      total = 0_i64
+      loop do
+        n = src.read(buf)
+        break if n == 0
+        total += n
+        if limit && total > limit
+          raise IO::Error.new("Embedded decompression exceeded max size (#{limit} bytes)")
+        end
+        dst.write(buf[0, n])
+      end
+      total
     end
 
     # Delegate all operations to zip_provider
@@ -151,8 +185,6 @@ module VFS
     end
 
     # === CAPABILITY OVERRIDES ===
-    # EmbeddedProvider is always read-only
-    # Delegates other capabilities to underlying zip provider
 
     def readonly? : Bool
       true

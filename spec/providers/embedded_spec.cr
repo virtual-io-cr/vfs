@@ -47,9 +47,13 @@ def run_embedded_test(test_name : String, assets_dir : String, binary : String, 
   # Build the test helper
   output = IO::Memory.new
   error = IO::Memory.new
+  args = ["build", "spec/support/embedded_test_helper.cr", "-o", binary]
+  {% if flag?(:darwin) %}
+    args << "--link-flags=-fuse-ld=ld"
+  {% end %}
   result = Process.run(
     "crystal",
-    ["build", "spec/support/embedded_test_helper.cr", "-o", binary],
+    args,
     output: output,
     error: error
   )

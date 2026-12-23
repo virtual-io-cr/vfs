@@ -1,3 +1,5 @@
+require "sync/rw_lock"
+
 module VFS
   # FileSystem is the main coordinator that holds a provider and provides
   # file and dir sub-objects for accessing File and Dir operations.
@@ -6,25 +8,48 @@ module VFS
     getter! file : FileProxy
     getter! dir : DirProxy
 
-    @current_dir : String # Virtual CWD (managed here, not by provider)
+    @default_dir : String
+    @fiber_dirs : Hash(UInt64, String)
+    @dir_lock : Sync::RWLock
 
     def initialize(@provider : Provider, cwd : String? = nil)
       # Default CWD to "/" or caller can specify
-      @current_dir = cwd || "/"
+      @default_dir = cwd || "/"
+      @fiber_dirs = {} of UInt64 => String
+      @dir_lock = Sync::RWLock.new
       @file = FileProxy.new(self)
       @dir = DirProxy.new(self)
     end
 
-    property current_dir : String
+    # Fiber-local virtual CWD
+    def current_dir : String
+      @dir_lock.read { @fiber_dirs[Fiber.current.object_id]? || @default_dir }
+    end
 
-    # Resolve relative paths against virtual CWD
+    def current_dir=(dir : String) : String
+      raise ArgumentError.new("Path contains null byte") if dir.includes?('\0')
+      fid = Fiber.current.object_id
+      @dir_lock.write do
+        if dir == @default_dir
+          @fiber_dirs.delete(fid)
+        else
+          @fiber_dirs[fid] = dir
+        end
+      end
+      dir
+    end
+
+    # Resolve relative paths against fiber-local virtual CWD
     @[Logit::Log(log_args: false, log_return: false)]
     def resolve_path(path : Path | String) : String
-      p = Path.new(path)
+      str = path.to_s
+      raise ArgumentError.new("Path contains null byte") if str.includes?('\0')
+
+      p = Path.new(str)
       if p.absolute?
         p.to_s
       else
-        Path.new(@current_dir, path).normalize.to_s
+        Path.new(current_dir, str).normalize.to_s
       end
     end
   end

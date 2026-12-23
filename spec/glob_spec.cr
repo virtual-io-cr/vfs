@@ -254,4 +254,53 @@ describe VFS::Glob do
       yielded.should contain("/b.txt")
     end
   end
+
+  describe "hardening: symlinks, dotfiles, and consecutive **" do
+    it "does not follow symlinked directories when follow_symlinks is false" do
+      vfs = VFS.memory
+      vfs.dir.mkdir("/real")
+      vfs.file.write("/real/a.txt", "a")
+      vfs.dir.mkdir("/base")
+      vfs.file.symlink("/real", "/base/link")
+
+      results = vfs.dir.glob("/base/**/*.txt", follow_symlinks: false)
+      results.should be_empty
+
+      followed = vfs.dir.glob("/base/**/*.txt", follow_symlinks: true)
+      followed.should contain("/base/link/a.txt")
+    end
+
+    it "terminates safely on circular directory symlinks even with follow_symlinks: true" do
+      vfs = VFS.memory
+      vfs.dir.mkdir("/loop")
+      vfs.file.write("/loop/file.txt", "ok")
+      vfs.file.symlink("/loop", "/loop/self")
+
+      results = vfs.dir.glob("/loop/**/*.txt", follow_symlinks: true)
+      results.should contain("/loop/file.txt")
+    end
+
+    it "collapses consecutive ** segments" do
+      vfs = VFS.memory
+      vfs.dir.mkdir_p("/x/y")
+      vfs.file.write("/x/y/z.txt", "z")
+
+      results = vfs.dir.glob("/x/**/**/**/*.txt")
+      results.should eq(["/x/y/z.txt"])
+    end
+
+    it "respects DotFiles match option" do
+      vfs = VFS.memory
+      vfs.file.write("/.hidden.txt", "secret")
+      vfs.file.write("/visible.txt", "public")
+
+      default_results = vfs.dir.glob("/*.txt")
+      default_results.should contain("/visible.txt")
+      default_results.should_not contain("/.hidden.txt")
+
+      dot_results = vfs.dir.glob("/*.txt", match: File::MatchOptions::DotFiles)
+      dot_results.should contain("/visible.txt")
+      dot_results.should contain("/.hidden.txt")
+    end
+  end
 end

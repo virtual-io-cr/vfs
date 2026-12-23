@@ -225,10 +225,23 @@ describe VFS::OverlayProvider do
       overlay = VFS::OverlayProvider.new(upper, lower)
       upper.mkdir("/dir", File::Permissions.new(0o755))
 
+      # Cannot rmdir while lower-layer child is still visible
+      expect_raises(File::Error, /not empty/i) do
+        overlay.rmdir("/dir")
+      end
+
+      # After deleting visible child, rmdir succeeds and marks dir opaque
+      overlay.delete_file("/dir/file.txt")
       overlay.rmdir("/dir")
 
       overlay.directory?("/dir").should be_false
       overlay.exists?("/dir/file.txt").should be_false
+
+      # Recreating the directory preserves opaque marker so lower-layer files are not resurrected
+      overlay.mkdir("/dir", File::Permissions.new(0o755))
+      overlay.directory?("/dir").should be_true
+      overlay.exists?("/dir/file.txt").should be_false
+      overlay.children("/dir").should be_empty
     end
   end
 
@@ -551,6 +564,54 @@ describe VFS::OverlayProvider do
 
       # File should now exist in upper
       upper.exists?("/file.txt").should be_true
+    end
+  end
+
+  describe "hardening: symlink loops, root whiteouts, and directory rename" do
+    it "detects symlink loops in info? without stack overflow" do
+      upper = VFS::MemoryProvider.new
+      lower = VFS::MemoryProvider.new
+      overlay = VFS::OverlayProvider.new(upper, lower)
+
+      overlay.symlink("/b", "/a")
+      overlay.symlink("/a", "/b")
+
+      expect_raises(File::Error, /Too many levels/) do
+        overlay.info?("/a", follow_symlinks: true)
+      end
+    end
+
+    it "hides root-level whited-out files in entries('/')" do
+      upper = VFS::MemoryProvider.new
+      lower = VFS::MemoryProvider.new
+      lower.write("/root_a.txt", "a")
+      lower.write("/root_b.txt", "b")
+
+      overlay = VFS::OverlayProvider.new(upper, lower)
+      overlay.delete_file("/root_a.txt")
+
+      children = overlay.children("/")
+      children.should_not contain("root_a.txt")
+      children.should contain("root_b.txt")
+    end
+
+    it "supports renaming merged directories across layers" do
+      upper = VFS::MemoryProvider.new
+      lower = VFS::MemoryProvider.new
+      lower.mkdir_p("/dir/sub")
+      lower.write("/dir/lower.txt", "from_lower")
+      lower.write("/dir/sub/nested.txt", "nested")
+
+      overlay = VFS::OverlayProvider.new(upper, lower)
+      overlay.write("/dir/upper.txt", "from_upper")
+      overlay.rename("/dir", "/moved")
+
+      overlay.directory?("/dir").should be_false
+      overlay.exists?("/dir/lower.txt").should be_false
+      overlay.directory?("/moved").should be_true
+      overlay.read("/moved/lower.txt").should eq("from_lower")
+      overlay.read("/moved/upper.txt").should eq("from_upper")
+      overlay.read("/moved/sub/nested.txt").should eq("nested")
     end
   end
 end

@@ -1,5 +1,6 @@
 require "openssl/hmac"
 require "digest/sha256"
+require "uri"
 
 module VFS::S3
   # AWS Signature Version 4 signing implementation
@@ -10,36 +11,47 @@ module VFS::S3
 
     # Sign an HTTP request with AWS Signature V4
     def sign(request : HTTP::Request, service : String = "s3", payload : String = "") : HTTP::Request
-      # Current timestamp in ISO8601 format
       now = Time.utc
       amz_date = now.to_s("%Y%m%dT%H%M%SZ")
       date_stamp = now.to_s("%Y%m%d")
 
-      # Add required headers
-      request.headers["Host"] ||= request.resource.split('/')[2]? || ""
+      # Add required Host header (including non-default port if present)
+      unless request.headers.has_key?("Host")
+        uri = URI.parse(request.resource)
+        if host = uri.host
+          request.headers["Host"] = format_host_header(host, uri.port, uri.scheme)
+        end
+      end
       request.headers["X-Amz-Date"] = amz_date
 
-      # Calculate payload hash
       payload_hash = sha256_hex(payload)
       request.headers["X-Amz-Content-Sha256"] = payload_hash
 
-      # Step 1: Create canonical request
       canonical_request = create_canonical_request(request, payload_hash)
 
-      # Step 2: Create string to sign
       credential_scope = "#{date_stamp}/#{@region}/#{service}/aws4_request"
       string_to_sign = create_string_to_sign(amz_date, credential_scope, canonical_request)
 
-      # Step 3: Calculate signature
       signing_key = get_signature_key(date_stamp, @region, service)
       signature = OpenSSL::HMAC.hexdigest(OpenSSL::Algorithm::SHA256, signing_key, string_to_sign)
 
-      # Step 4: Add authorization header
       signed_headers = get_signed_headers(request)
       authorization = "AWS4-HMAC-SHA256 Credential=#{@access_key}/#{credential_scope}, SignedHeaders=#{signed_headers}, Signature=#{signature}"
       request.headers["Authorization"] = authorization
 
       request
+    end
+
+    private def format_host_header(host : String, port : Int32?, scheme : String?) : String
+      if port && !default_port?(scheme, port)
+        "#{host}:#{port}"
+      else
+        host
+      end
+    end
+
+    private def default_port?(scheme : String?, port : Int32) : Bool
+      (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
     end
 
     private def create_canonical_request(request : HTTP::Request, payload_hash : String) : String
@@ -58,30 +70,54 @@ module VFS::S3
     end
 
     private def canonical_uri(resource : String) : String
-      # Extract path from resource, URI encode it
       uri = URI.parse(resource)
       path = uri.path || "/"
       path = "/" if path.empty?
 
-      # URI encode each segment
-      path.split('/').map { |segment| URI.encode_path_segment(segment) }.join('/')
+      # Decode first to avoid double-encoding pre-encoded segments, then RFC 3986 encode
+      path.split('/').map do |segment|
+        decoded = begin
+          URI.decode(segment)
+        rescue
+          segment
+        end
+        rfc3986_encode(decoded)
+      end.join('/')
     end
 
     private def canonical_query_string(params : HTTP::Params?) : String
       return "" unless params
 
-      # Sort parameters by key, URI encode both keys and values
-      sorted = params.to_h.to_a.sort_by(&.[0])
-      sorted.flat_map do |(key, values)|
-        values = [values] unless values.is_a?(Array)
-        values.map do |value|
-          "#{URI.encode_www_form(key)}=#{URI.encode_www_form(value)}"
-        end
-      end.join('&')
+      pairs = [] of Tuple(String, String)
+      params.each do |key, value|
+        pairs << {rfc3986_encode(key), rfc3986_encode(value)}
+      end
+      pairs.sort!
+      pairs.map { |(k, v)| "#{k}=#{v}" }.join('&')
     end
 
+    # RFC 3986 unreserved characters: A-Z a-z 0-9 - _ . ~
+    # Spaces encode as %20 (never '+'), hex digits are uppercase.
+    private def rfc3986_encode(str : String) : String
+      String.build(str.bytesize) do |io|
+        str.each_byte do |byte|
+          if (byte >= 'A'.ord && byte <= 'Z'.ord) ||
+             (byte >= 'a'.ord && byte <= 'z'.ord) ||
+             (byte >= '0'.ord && byte <= '9'.ord) ||
+             byte == '-'.ord || byte == '_'.ord || byte == '.'.ord || byte == '~'.ord
+            io.write_byte(byte)
+          else
+            io << '%'
+            io << HEX_CHARS[byte >> 4]
+            io << HEX_CHARS[byte & 0x0F]
+          end
+        end
+      end
+    end
+
+    HEX_CHARS = "0123456789ABCDEF"
+
     private def canonical_headers(request : HTTP::Request) : String
-      # Get all headers, lowercase names, sort by name
       headers = request.headers.to_h.map do |(name, values)|
         {name.downcase, values.is_a?(Array) ? values.join(',').strip : values.to_s.strip}
       end
@@ -91,7 +127,6 @@ module VFS::S3
     end
 
     private def get_signed_headers(request : HTTP::Request) : String
-      # Get all header names, lowercase, sort
       keys = request.headers.to_h.keys.map(&.downcase)
       keys.sort!.join(';')
     end

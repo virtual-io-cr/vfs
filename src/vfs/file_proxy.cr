@@ -187,7 +187,9 @@ module VFS
 
     @[Logit::Log(log_return: false)]
     def symlink(old_path : Path | String, new_path : Path | String) : Nil
-      provider.symlink(resolve(old_path), resolve(new_path))
+      target = old_path.to_s
+      raise ArgumentError.new("Path contains null byte") if target.includes?('\0')
+      provider.symlink(target, resolve(new_path))
     end
 
     @[Logit::Log(log_return: false)]
@@ -255,8 +257,11 @@ module VFS
                  encoding = nil, invalid = nil, blocking = false) : VirtualFile
       dir_resolved = dir ? resolve(dir) : provider.temp_directory
       handle = provider.tempfile(prefix, suffix, dir: dir_resolved, encoding: encoding, invalid: invalid)
-      # Get the path from the handle if it's a File
-      path = handle.responds_to?(:path) ? handle.as(File).path : provider.tempname(prefix, suffix, dir: dir_resolved)
+      path = if handle.responds_to?(:path)
+               handle.path.to_s
+             else
+               provider.tempname(prefix, suffix, dir: dir_resolved)
+             end
       VirtualFile.new(path, handle, self)
     end
 

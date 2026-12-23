@@ -1,3 +1,5 @@
+require "random/secure"
+
 module VFS
   # Read-only error for write operations on read-only filesystems
   class ReadOnlyError < Exception
@@ -174,6 +176,9 @@ module VFS
 
     # Copy file with permissions
     def copy(src : Path | String, dst : Path | String) : Nil
+      return if Path.new(src).normalize == Path.new(dst).normalize
+      return if (same?(src, dst, follow_symlinks: true) rescue false)
+
       src_io = open(src, "r")
       begin
         dst_io = open(dst, "w")
@@ -195,7 +200,10 @@ module VFS
       else
         # Create empty file
         io = open(path, "w")
-        io.close
+        begin
+        ensure
+          io.close
+        end
       end
     end
 
@@ -335,9 +343,8 @@ module VFS
       dir ||= temp_directory
       prefix ||= "temp"
       suffix ||= ""
-      timestamp = Time.utc.to_unix_ms
-      random = Random.rand(100000..999999)
-      Path.new(dir, "#{prefix}#{timestamp}_#{random}#{suffix}").to_s
+      random = Random::Secure.hex(16)
+      Path.new(dir, "#{prefix}#{random}#{suffix}").to_s
     end
 
     # === PERMISSION CHECKS ===

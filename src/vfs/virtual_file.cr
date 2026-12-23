@@ -13,12 +13,10 @@ module VFS
 
     # === IO DELEGATION ===
 
-    @[Logit::Log(log_args: false, log_return: false)]
     def read(slice : Bytes) : Int32
       @handle.read(slice)
     end
 
-    @[Logit::Log(log_args: false, log_return: false)]
     def write(slice : Bytes) : Nil
       @handle.write(slice)
     end
@@ -70,8 +68,9 @@ module VFS
 
     @[Logit::Log(log_return: false)]
     def truncate(size : Int = 0) : Nil
-      if @handle.responds_to?(:truncate)
-        @handle.as(File).truncate(size)
+      handle = @handle
+      if handle.responds_to?(:truncate)
+        handle.truncate(size)
       else
         raise NotImplementedError.new("truncate not supported by this provider")
       end

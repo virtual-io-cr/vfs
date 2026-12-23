@@ -240,5 +240,17 @@ describe VFS::VirtualDir do
       dir.read.should be_nil
       dir.close
     end
+
+    it "raises IO::Error when operating on a closed VirtualDir" do
+      vfs = VFS.memory
+      vfs.dir.mkdir("/closed_ops")
+      dir = vfs.dir.open("/closed_ops")
+      dir.close
+
+      expect_raises(IO::Error, /Closed/) { dir.read }
+      expect_raises(IO::Error, /Closed/) { dir.entries }
+      expect_raises(IO::Error, /Closed/) { dir.rewind }
+      expect_raises(IO::Error, /Closed/) { dir.pos = 0 }
+    end
   end
 end

@@ -377,9 +377,9 @@ describe "Provider Advanced Tests" do
       end
     end
 
-    it "auto-flushes on finalize when modified" do
+    it "flushes on close when modified" do
       tempdir = Dir.tempdir
-      zip_path = Path.new(tempdir, "vfs_zip_finalize_#{Time.utc.to_unix_ms}.zip")
+      zip_path = Path.new(tempdir, "vfs_zip_close_#{Time.utc.to_unix_ms}.zip")
 
       begin
         # Create initial zip
@@ -393,9 +393,9 @@ describe "Provider Advanced Tests" do
         # Make a change
         provider.write("/new.txt", "new content")
 
-        # Close without explicit flush
-        provider.finalize
-        io.close
+        # Close should flush pending changes
+        provider.close
+        io.close unless io.closed?
 
         # Reopen and verify change was persisted
         io2 = File.open(zip_path, "r")

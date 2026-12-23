@@ -19,17 +19,20 @@ module VFS
     # Get all entries (cached)
     @[Logit::Log(log_return: false)]
     def entries : Array(String)
+      check_open
       @entries ||= @dir_proxy.entries(@path)
     end
 
     # Get entries without "." and ".."
     @[Logit::Log(log_return: false)]
     def children : Array(String)
+      check_open
       @dir_proxy.children(@path)
     end
 
     # Read next entry
     def read : String?
+      check_open
       ents = entries
       return nil if @pos >= ents.size
       entry = ents[@pos]
@@ -39,6 +42,7 @@ module VFS
 
     # Reset position to beginning
     def rewind : self
+      check_open
       @pos = 0
       self
     end
@@ -50,6 +54,7 @@ module VFS
 
     # Set position in directory stream
     def pos=(value : Int32) : Int32
+      check_open
       @pos = value.clamp(0, entries.size)
       @pos
     end
@@ -107,6 +112,10 @@ module VFS
       pp.text(@path)
       pp.text(" (closed)") if closed?
       pp.text(">")
+    end
+
+    private def check_open : Nil
+      raise IO::Error.new("Closed directory") if @closed
     end
   end
 end

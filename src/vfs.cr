@@ -20,13 +20,22 @@ require "./vfs/providers/embedded"
 
 module VFS
   # In-memory filesystem (safe default - won't touch real disk)
-  def self.memory : FileSystem
-    FileSystem.new(MemoryProvider.new)
+  def self.memory(
+    max_file_size : Int64? = nil,
+    max_total_bytes : Int64? = nil,
+    max_entries : Int32? = nil,
+  ) : FileSystem
+    FileSystem.new(MemoryProvider.new(
+      max_file_size: max_file_size,
+      max_total_bytes: max_total_bytes,
+      max_entries: max_entries,
+    ))
   end
 
   # Local filesystem (wraps real File/Dir)
-  def self.local : FileSystem
-    FileSystem.new(LocalProvider.new)
+  # Pass `root` to jail all operations inside a canonical directory.
+  def self.local(root : String? = nil) : FileSystem
+    FileSystem.new(LocalProvider.new(root))
   end
 
   # S3 and S3-compatible storage
@@ -51,14 +60,38 @@ module VFS
   end
 
   # Zip file filesystem (read/write)
-  def self.zip(path : String, readonly : Bool = false, auto_flush : Bool = false) : FileSystem
+  def self.zip(
+    path : String,
+    readonly : Bool = false,
+    auto_flush : Bool = false,
+    max_file_size : Int64? = nil,
+    max_total_bytes : Int64? = nil,
+  ) : FileSystem
     io = ::File.open(path, readonly ? "r" : "r+")
-    FileSystem.new(ZipProvider.new(io, readonly, auto_flush: auto_flush))
+    FileSystem.new(ZipProvider.new(
+      io,
+      readonly,
+      auto_flush: auto_flush,
+      max_file_size: max_file_size,
+      max_total_bytes: max_total_bytes,
+    ))
   end
 
   # Zip filesystem from IO
-  def self.zip(io : IO, readonly : Bool = false, auto_flush : Bool = false) : FileSystem
-    FileSystem.new(ZipProvider.new(io, readonly, auto_flush: auto_flush))
+  def self.zip(
+    io : IO,
+    readonly : Bool = false,
+    auto_flush : Bool = false,
+    max_file_size : Int64? = nil,
+    max_total_bytes : Int64? = nil,
+  ) : FileSystem
+    FileSystem.new(ZipProvider.new(
+      io,
+      readonly,
+      auto_flush: auto_flush,
+      max_file_size: max_file_size,
+      max_total_bytes: max_total_bytes,
+    ))
   end
 
   # Embedded filesystem (runtime - reads from executable binary)
