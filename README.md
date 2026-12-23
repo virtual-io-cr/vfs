@@ -1,17 +1,16 @@
 # VFS - Virtual File System for Crystal
 
-A flexible, pluggable virtual file system abstraction for Crystal that provides drop-in replacements for Crystal's core `File` and `Dir` classes. Switch between multiple storage backends (memory, local filesystem, S3, Zip archives, overlay, embedded) without changing your code.
+[![CI](https://github.com/virtual-io-cr/vfs/actions/workflows/ci.yml/badge.svg)](https://github.com/virtual-io-cr/vfs/actions/workflows/ci.yml)
+
+A flexible, pluggable, concurrency-safe virtual file system abstraction for Crystal that provides drop-in replacements for Crystal's core `File` and `Dir` classes. Switch between multiple storage backends (memory, jailed local filesystem, S3, Zip archives, overlay, embedded) without changing your code.
 
 ## Features
 
 - **Drop-in Replacement**: `vfs.file` and `vfs.dir` are one-to-one replacements for Crystal's `File` and `Dir` classes
-- **Transparent Swapping**: Use `VFS::Context` mixin to replace `File` and `Dir` in any scope - existing code works unchanged
-- **Multiple Providers**: Memory, Local filesystem, S3/MinIO, Zip archives (read/write), Overlay, Embedded
-- **Streaming I/O**: Efficient streaming with bounded memory usage
-- **Safe Defaults**: Memory filesystem by default - won't touch real disk
-- **Test-Friendly**: Test file I/O code without touching the real filesystem
-- **S3 Support**: Full S3 compatibility with multipart uploads, range reads, and server-side copy
-- **Zip Support**: Read/write access to ZIP archives with full file system operations
+- **Fiber-Local Context Swapping**: Use `VFS::Context` (`with_vfs`) to isolate filesystem providers per fiber without global state races
+- **Sandbox-Safe**: Optional root-jailing in `VFS.local(root)` (blocks `..` traversal, null bytes, and symlink escapes), configurable quotas (`max_file_size`, `max_total_bytes`, `max_entries`) in `MemoryProvider` & `ZipProvider`, and Zip-Slip / Zip-Bomb protection
+- **High-Performance Concurrency**: Built with `Sync::RWLock`, `Atomic` counters, and `Channel`-pooled S3 connections (zero `Mutex`)
+- **Multiple Providers**: Memory, Local filesystem (optionally chroot-jailed), S3/RustFS/MinIO, Zip archives (read/write), Overlay (copy-on-write with whiteouts), Embedded
 - **Post-Build Embedding**: Embed compressed assets into binaries after compilation with `vfs-embed` CLI tool
 
 ## Installation
@@ -21,7 +20,7 @@ A flexible, pluggable virtual file system abstraction for Crystal that provides 
    ```yaml
    dependencies:
      vfs:
-       github: Sequins-dev/crystal-vfs
+       github: virtual-io-cr/vfs
    ```
 
 2. Run `shards install`
@@ -38,9 +37,9 @@ vfs = VFS.memory
 vfs.file.write("/hello.txt", "Hello, World!")
 vfs.file.read("/hello.txt") # => "Hello, World!"
 
-# Local filesystem
-vfs = VFS.local
-vfs.file.write("./test.txt", "data")
+# Local filesystem (unrestricted or root-jailed for sandboxing)
+vfs = VFS.local("/path/to/sandbox") # blocks '..' and symlink escapes outside root
+vfs.file.write("/test.txt", "data")
 
 # S3 or S3-compatible storage (MinIO, DigitalOcean Spaces, etc.)
 vfs = VFS.s3(
