@@ -318,7 +318,7 @@ module VFS
       key = normalize_path(path)
 
       @lock.read do
-        return nil if @deleted_files.includes?(key) || @deleted_dirs.includes?(key)
+        return if @deleted_files.includes?(key) || @deleted_dirs.includes?(key)
 
         if content = @pending_files[key]?
           return VFS::FileInfo.new(

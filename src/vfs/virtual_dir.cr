@@ -34,7 +34,7 @@ module VFS
     def read : String?
       check_open
       ents = entries
-      return nil if @pos >= ents.size
+      return if @pos >= ents.size
       entry = ents[@pos]
       @pos += 1
       entry

@@ -421,7 +421,7 @@ module ProviderSpecs
         it "generates unique tempnames" do
           provider = block.call
           next unless provider.supports_temp_directory?
-          names = 3.times.map { provider.tempname("test", ".tmp") }.to_a
+          names = Array.new(3) { provider.tempname("test", ".tmp") }
           names.uniq.size.should eq(3)
         end
 

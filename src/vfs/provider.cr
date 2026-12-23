@@ -177,7 +177,12 @@ module VFS
     # Copy file with permissions
     def copy(src : Path | String, dst : Path | String) : Nil
       return if Path.new(src).normalize == Path.new(dst).normalize
-      return if same?(src, dst, follow_symlinks: true) rescue false
+      is_same = begin
+        same?(src, dst, follow_symlinks: true)
+      rescue
+        false
+      end
+      return if is_same
 
       src_io = open(src, "r")
       begin

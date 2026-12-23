@@ -427,7 +427,7 @@ describe "Provider Advanced Tests" do
       end
 
       # Collect results
-      collected = 3.times.map { results.receive }.to_a.sort
+      collected = Array.new(3) { results.receive }.sort
       collected.should eq(["content1", "content2", "content3"])
     end
 

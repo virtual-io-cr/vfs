@@ -146,7 +146,7 @@ module VFS
         return result
       end
 
-      return nil if whited_out_unlocked?(key)
+      return if whited_out_unlocked?(key)
 
       if result = @lower.info?(key, follow_symlinks: false)
         return result
@@ -465,12 +465,10 @@ module VFS
         end
 
         paths_to_create.reverse_each do |path_to_create|
-          begin
-            @upper.mkdir(path_to_create, mode)
-            # Clear whiteout, preserve opaque marker
-            remove_whiteout_unlocked(path_to_create)
-          rescue File::AlreadyExistsError
-          end
+          @upper.mkdir(path_to_create, mode)
+          # Clear whiteout, preserve opaque marker
+          remove_whiteout_unlocked(path_to_create)
+        rescue File::AlreadyExistsError
         end
       end
     end

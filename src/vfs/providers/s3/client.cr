@@ -90,7 +90,7 @@ module VFS::S3
     # HEAD object to get size (returns nil if 404, raises on other non-2xx errors)
     def get_object_size(key : String) : Int64?
       response = head_object(key)
-      return nil if response.status_code == 404
+      return if response.status_code == 404
       unless (200..299).includes?(response.status_code)
         raise IO::Error.new("S3 HEAD failed (#{response.status_code}): #{extract_s3_error(response)}")
       end

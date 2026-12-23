@@ -83,7 +83,7 @@ module VFS
       # Root or explicit directory path
       if key.empty? || key.ends_with?("/")
         return dir_file_info(key) if key.empty? || directory?(key)
-        return nil
+        return
       end
 
       # Issue HEAD first to avoid an unnecessary ListObjectsV2 round-trip for files

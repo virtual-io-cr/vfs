@@ -55,7 +55,7 @@ module VFS
                    LibC.lstat(resolved, pointerof(stat))
                  end
 
-        return nil if result != 0
+        return if result != 0
 
         VFS::FileInfo.from_file_info(
           real_info,

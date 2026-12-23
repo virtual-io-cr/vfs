@@ -14,7 +14,7 @@ def s3_configured? : Bool
 end
 
 def create_test_vfs : VFS::FileSystem?
-  return nil unless s3_configured?
+  return unless s3_configured?
 
   bucket = ENV["VFS_S3_TEST_BUCKET"]
   region = ENV["AWS_REGION"]? || "us-east-1"
