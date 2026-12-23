@@ -13,21 +13,20 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Start MinIO
+    - name: Start RustFS (S3-compatible server)
       run: |
-        docker run -d --name minio \
+        docker run -d --name rustfs \
           -p 9000:9000 \
-          -e MINIO_ROOT_USER=minioadmin \
-          -e MINIO_ROOT_PASSWORD=minioadmin \
-          quay.io/minio/minio server /data
+          -e RUSTFS_ACCESS_KEY=minioadmin \
+          -e RUSTFS_SECRET_KEY=minioadmin \
+          rustfs/rustfs:latest /data
 
-        # Wait for MinIO to be ready
         for i in {1..30}; do
-          if curl -sf http://localhost:9000/minio/health/live; then
-            echo "MinIO is ready"
+          if curl -sf http://localhost:9000/health || curl -s -o /dev/null http://localhost:9000/; then
+            echo "RustFS is ready"
             break
           fi
-          echo "Waiting for MinIO... ($i/30)"
+          echo "Waiting for RustFS... ($i/30)"
           sleep 1
         done
 
@@ -39,17 +38,13 @@ jobs:
     - name: Install dependencies
       run: shards install
 
-    - name: Setup MinIO test bucket
+    - name: Setup S3 test bucket
+      env:
+        AWS_ACCESS_KEY_ID: minioadmin
+        AWS_SECRET_ACCESS_KEY: minioadmin
+        AWS_DEFAULT_REGION: us-east-1
       run: |
-        # Install MinIO client
-        curl -O https://dl.min.io/client/mc/release/linux-amd64/mc
-        chmod +x mc
-
-        # Configure MinIO client
-        ./mc alias set minio http://localhost:9000 minioadmin minioadmin
-
-        # Create test bucket
-        ./mc mb minio/vfs-test || true
+        aws --endpoint-url http://localhost:9000 s3 mb s3://vfs-test || true
 
     - name: Run specs
       env:
