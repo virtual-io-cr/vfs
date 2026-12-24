@@ -111,8 +111,15 @@ providers = [
   ProviderConfig.new("Local", local_vfs, "#{temp_dir}/"),
   ProviderConfig.new("Memory", VFS.memory, "/"),
   ProviderConfig.new("Overlay", VFS.overlay(VFS::MemoryProvider.new, VFS::MemoryProvider.new), "/"),
-  ProviderConfig.new("Embedded", VFS.embedded("test_data", __DIR__), "/", read_only: true),
 ]
+
+# Add Embedded if benchmark binary has embedded test_data (via vfs-embed)
+begin
+  providers << ProviderConfig.new("Embedded", VFS.embedded, "/", read_only: true)
+  puts "✓ Embedded provider enabled"
+rescue
+  puts "ℹ Embedded provider skipped (run vfs-embed on benchmark binary to include)"
+end
 
 # Add S3 if configured
 if ENV["VFS_S3_TEST_BUCKET"]?
