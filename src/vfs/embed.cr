@@ -4,11 +4,21 @@ require "compress/zlib"
 require "compress/deflate"
 
 module VFS
-  # API for embedding assets into executables
+  # Post-build asset embedding API used by the `vfs-embed` CLI tool and read at
+  # runtime by `VFS::EmbeddedProvider`.
+  #
+  # ```
+  # result = VFS::Embed.embed("./myapp", "./assets", VFS::Embed::Compression::Gzip)
+  # puts "Embedded #{result[:file_count]} files (#{result[:compressed_size]} bytes)"
+  # ```
   module Embed
-    MAGIC   = "VFSEMBD".to_slice # 7 bytes
+    # :nodoc:
+    MAGIC = "VFSEMBD".to_slice # 7 bytes
+
+    # :nodoc:
     VERSION = 0x01_u8
 
+    # Compression algorithm applied to the embedded ZIP payload.
     enum Compression : UInt8
       None    = 0
       Gzip    = 1
@@ -16,7 +26,12 @@ module VFS
       Deflate = 3
     end
 
-    # Embed assets from a directory into an executable
+    # Packages all files under `assets_dir` into a ZIP archive, compresses it
+    # with `compression`, and appends the payload + 16-byte trailer to
+    # `executable_path` (replacing any previously embedded payload).
+    #
+    # Returns a `NamedTuple` containing `:file_count`, `:compressed_size`,
+    # `:uncompressed_size`, and `:compression`.
     def self.embed(executable_path : String, assets_dir : String, compression : Compression = Compression::Gzip)
       # Create zip of assets
       zip_io = IO::Memory.new

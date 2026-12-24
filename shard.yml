@@ -12,9 +12,9 @@ license: MIT
 
 crystal: '>= 1.18.2'
 
-repository: https://github.com/Sequins-dev/crystal-vfs
+repository: https://github.com/virtual-io-cr/vfs
 
-documentation: https://github.com/Sequins-dev/crystal-vfs#readme
+documentation: https://github.com/virtual-io-cr/vfs#readme
 
 dependencies:
   logit:

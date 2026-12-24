@@ -7,11 +7,11 @@ A flexible, pluggable, concurrency-safe virtual file system abstraction for Crys
 ## Features
 
 - **Drop-in Replacement**: `vfs.file` and `vfs.dir` are one-to-one replacements for Crystal's `File` and `Dir` classes
-- **Fiber-Local Context Swapping**: Use `VFS::Context` (`with_vfs`) to isolate filesystem providers per fiber without global state races
-- **Sandbox-Safe**: Optional root-jailing in `VFS.local(root)` (blocks `..` traversal, null bytes, and symlink escapes), configurable quotas (`max_file_size`, `max_total_bytes`, `max_entries`) in `MemoryProvider` & `ZipProvider`, and Zip-Slip / Zip-Bomb protection
+- **Fiber-Local Context Swapping**: Use `VFS::Context.with_vfs(fs) { ... }` to isolate filesystem providers per fiber without global state races
+- **Sandbox-Safe**: Optional root-jailing in `VFS.local(root)` (blocks `..` traversal, null bytes, and symlink escapes), configurable quotas (`max_file_size`, `max_total_bytes`, `max_entries`) in `VFS.memory` & `VFS.zip`, and Zip-Slip / Zip-Bomb protection
 - **High-Performance Concurrency**: Built with `Sync::RWLock`, `Atomic` counters, and `Channel`-pooled S3 connections (zero `Mutex`)
 - **Multiple Providers**: Memory, Local filesystem (optionally chroot-jailed), S3/RustFS/MinIO, Zip archives (read/write), Overlay (copy-on-write with whiteouts), Embedded
-- **Post-Build Embedding**: Embed compressed assets into binaries after compilation with `vfs-embed` CLI tool
+- **Post-Build Embedding**: Embed compressed assets into binaries after compilation with the `vfs-embed` CLI tool
 
 ## Installation
 
@@ -32,8 +32,12 @@ A flexible, pluggable, concurrency-safe virtual file system abstraction for Crys
 ```crystal
 require "vfs"
 
-# In-memory filesystem (safe default)
-vfs = VFS.memory
+# In-memory filesystem (safe default) with optional resource quotas
+vfs = VFS.memory(
+  max_file_size: 1_048_576_i64,   # 1 MiB per file
+  max_total_bytes: 10_485_760_i64, # 10 MiB total
+  max_entries: 1000,               # max files + dirs + symlinks
+)
 vfs.file.write("/hello.txt", "Hello, World!")
 vfs.file.read("/hello.txt") # => "Hello, World!"
 
@@ -47,31 +51,38 @@ vfs = VFS.s3(
   region: "us-east-1",
   access_key: ENV["AWS_ACCESS_KEY_ID"],
   secret_key: ENV["AWS_SECRET_ACCESS_KEY"],
-  endpoint: "https://s3.amazonaws.com"  # Optional, for S3-compatible services
+  endpoint: "https://s3.amazonaws.com", # Optional, for S3-compatible services
 )
 vfs.file.write("documents/report.pdf", pdf_data)
 
 # Overlay filesystem (union mount with copy-on-write)
-# Writes go to upper layer, reads check upper then lower
-upper = VFS.memory
-lower = VFS.local
+# VFS.overlay takes Provider instances (e.g. MemoryProvider, LocalProvider, or fs.provider)
+upper = VFS::MemoryProvider.new
+lower = VFS::LocalProvider.new("/path/to/base")
 vfs = VFS.overlay(upper, lower)
-vfs.file.write("config.txt", "modified")  # Goes to upper layer
-vfs.file.read("system.conf")              # Reads from lower if not in upper
+vfs.file.write("/config.txt", "modified") # Goes to upper layer
+vfs.file.read("/system.conf")             # Reads from lower if not in upper
 
-# Zip filesystem (read/write support for zip archives)
-vfs = VFS.zip("archive.zip")
-vfs.file.write("/new.txt", "data")  # Modifies zip!
-vfs.provider.as(VFS::ZipProvider).flush  # Write changes to disk
+# Convenience helper: overlay with an in-memory upper layer
+vfs = VFS.overlay_memory(VFS::LocalProvider.new("/path/to/base"))
 
-# Zip filesystem with auto-flush (slower, but no manual flush)
+# Zip filesystem (read/write support for zip archives, with optional quotas)
+vfs = VFS.zip(
+  "archive.zip",
+  max_file_size: 10_485_760_i64,
+  max_total_bytes: 52_428_800_i64,
+)
+vfs.file.write("/new.txt", "data")     # Buffers modification in memory
+vfs.provider.as(VFS::ZipProvider).flush # Atomically persists changes to disk
+
+# Zip filesystem with auto-flush (persists automatically after each mutation)
 vfs = VFS.zip("archive.zip", auto_flush: true)
-vfs.file.write("/new2.txt", "data")  # Persisted when handle closes
+vfs.file.write("/new2.txt", "data") # Persisted when handle closes
 
 # Embedded filesystem (post-build asset bundling)
 # Files are embedded into the binary using the vfs-embed CLI tool
 vfs = VFS.embedded
-html = vfs.file.read("/index.html")  # Read-only access to embedded files
+html = vfs.file.read("/index.html") # Read-only access to embedded files
 ```
 
 **Building with embedded assets:**
@@ -86,63 +97,64 @@ vfs-embed myapp ./assets --compression=gzip
 ./myapp
 ```
 
-### Using the Context Mixin
+### Using the Context Mixin & Fiber-Local Overrides
 
-The `VFS::Context` mixin replaces `File` and `Dir` in your class scope with VFS-backed versions. This allows existing code using Crystal's standard `File` and `Dir` classes to work unchanged - simply include the mixin and your file operations automatically use the VFS provider.
+The `VFS::Context` mixin replaces `File` and `Dir` in your class scope with VFS-backed versions. Existing code using Crystal's standard `File` and `Dir` classes works unchanged.
 
 ```crystal
 class MyApp
   include VFS::Context  # Replaces File and Dir in this scope
-  with_vfs VFS.local    # Optional: configure provider at class level
+  with_vfs VFS.local    # Optional: configure class-level default (defaults to VFS.local)
 
   def save_config(data : String)
-    # This File.write now uses VFS instead of Crystal's File class
-    File.write("config.json", data)
+    # Uses VFS instead of ::File
+    File.write("/config.json", data)
   end
 
   def load_config : String
-    # This File.read now uses VFS instead of Crystal's File class
-    File.read("config.json")
+    # Uses VFS instead of ::File
+    File.read("/config.json")
   end
 
   def list_files : Array(String)
-    # This Dir.children now uses VFS instead of Crystal's Dir class
-    Dir.children(".")
+    # Uses VFS instead of ::Dir
+    Dir.children("/")
   end
 end
 
-# Uses configured filesystem (VFS.local in this case)
+# Uses configured class-level filesystem (VFS.local)
 app = MyApp.new
-app.save_config("{}")  # Writes to actual disk
+app.save_config("{}")
 
-# Can also switch providers dynamically
+# Switch class-level default dynamically
 MyApp.vfs = VFS.memory
-app.save_config("{}")  # Now writes to memory
+app.save_config("{}")
 
-# Or use S3
-MyApp.vfs = VFS.s3(bucket: "my-bucket", region: "us-east-1")
-app.save_config("{}")  # Now writes to S3
+# Scope an override strictly to the current fiber (safe for concurrent tests/requests)
+VFS::Context.with_vfs(VFS.memory) do
+  app.save_config(%({"env":"test"}))
+  app.load_config # => %({"env":"test"})
+end
 ```
 
-**How it works**: The mixin defines `File` and `Dir` modules in your class scope that shadow Crystal's `::File` and `::Dir`. All method calls are automatically forwarded to the VFS provider. Your code remains unchanged - it's a true drop-in replacement.
+**How it works**: The mixin defines `File` and `Dir` modules in your class scope that shadow Crystal's `::File` and `::Dir`. Calls resolve `VFS::Context.current_vfs?` first (set by `VFS::Context.with_vfs`), falling back to the class-level `vfs` provider.
 
 **Configuration options**:
-- Default (no `with_vfs`): Uses local filesystem (preserves normal File/Dir behavior)
-- `with_vfs VFS.local`: Explicitly use local filesystem
-- `with_vfs VFS.s3(...)`: Use S3 or S3-compatible storage
-- `with_vfs VFS.memory`: Use in-memory filesystem for testing/safety
-- `MyClass.vfs = ...`: Change provider dynamically at runtime
+- Default (no `with_vfs`): Uses `VFS.local` (preserves normal `File`/`Dir` behavior)
+- `with_vfs VFS.memory`: Configure class-level default provider
+- `MyClass.vfs = ...`: Change class-level default dynamically at runtime
+- `VFS::Context.with_vfs(fs) { ... }`: Fiber-local override (restores previous value on block exit)
 
 ### File Operations
 
-The `vfs.file` API is a direct one-to-one replacement for Crystal's `File` class - all methods work identically:
+The `vfs.file` API is a direct one-to-one replacement for Crystal's `File` class:
 
 ```crystal
 vfs = VFS.memory
 
 # Writing and reading (same as File.write / File.read)
 vfs.file.write("/data.txt", "content")
-vfs.file.read("/data.txt")
+vfs.file.read("/data.txt") # => "content"
 
 # Opening files with blocks
 vfs.file.open("/output.txt", "w") do |f|
@@ -154,9 +166,9 @@ end
 vfs.file.read_lines("/output.txt") # => ["Line 1", "Line 2"]
 
 # File info
-vfs.file.exists?("/data.txt")  # => true
-vfs.file.size("/data.txt")     # => 7
-vfs.file.directory?("/")       # => false
+vfs.file.exists?("/data.txt") # => true
+vfs.file.size("/data.txt")    # => 7
+vfs.file.directory?("/")      # => true
 
 # Copying, moving, deleting
 vfs.file.copy("/data.txt", "/backup.txt")
@@ -166,43 +178,57 @@ vfs.file.delete("/archive.txt")
 
 ### Directory Operations
 
-The `vfs.dir` API is a direct one-to-one replacement for Crystal's `Dir` class - all methods work identically:
+The `vfs.dir` API is a direct one-to-one replacement for Crystal's `Dir` class:
 
 ```crystal
 vfs = VFS.memory
 
 # Create directories (same as Dir.mkdir / Dir.mkdir_p)
 vfs.dir.mkdir("/app")
-vfs.dir.mkdir_p("/app/logs/2024")  # Creates parent directories
+vfs.dir.mkdir_p("/app/logs/2024") # Creates parent directories
 
 # List contents
 vfs.file.write("/app/config.json", "{}")
 vfs.file.write("/app/data.db", "")
-vfs.dir.children("/app")  # => ["config.json", "data.db"]
+vfs.dir.children("/app") # => ["logs", "config.json", "data.db"]
 
-# Change directory with block
+# Change directory with block (fiber-local virtual CWD)
 vfs.dir.cd("/app") do
-  file.write("local.txt", "data")  # Creates /app/local.txt
+  vfs.file.write("local.txt", "data") # Creates /app/local.txt
 end
 
-# Glob patterns
+# Glob patterns (absolute or relative to current virtual CWD)
 vfs.file.write("/app/test1.txt", "")
 vfs.file.write("/app/test2.txt", "")
 vfs.file.write("/app/data.json", "")
-vfs.dir.glob("*.txt")      # => ["/app/test1.txt", "/app/test2.txt"]
-vfs.dir.glob("**/*.json")  # => ["/app/data.json"]
+
+vfs.dir.glob("/app/*.txt") # => ["/app/local.txt", "/app/test1.txt", "/app/test2.txt"]
+vfs.dir.glob("**/*.json")  # => ["/app/config.json", "/app/data.json"]
 ```
 
 ### S3 Provider Features
 
 ```crystal
-# S3 provider supports all file modes with streaming I/O
+# Basic S3 filesystem
 vfs = VFS.s3(bucket: "my-bucket", region: "us-east-1")
+
+# Custom timeouts via VFS::S3Provider directly
+s3_provider = VFS::S3Provider.new(
+  bucket: "my-bucket",
+  region: "us-east-1",
+  endpoint: "http://localhost:9000",
+  connect_timeout: 5.seconds,
+  read_timeout: 30.seconds,
+  write_timeout: 30.seconds,
+)
+vfs = VFS::FileSystem.new(s3_provider)
 
 # Read mode - uses Range GET for efficient seeking
 vfs.file.open("large-file.bin", "r") do |f|
-  f.seek(1000)  # Only fetches data from position 1000
-  f.read(100)
+  f.seek(1000) # Only fetches data from position 1000
+  buf = Bytes.new(100)
+  n = f.read(buf)
+  chunk = buf[0, n]
 end
 
 # Write mode - uses multipart upload for large files
@@ -222,13 +248,20 @@ provider.store_metadata = true
 
 # Now chmod/utime work (stored in x-amz-meta-* headers)
 vfs.file.chmod("file.txt", 0o755)
+
+# Release pooled keep-alive HTTP connections when done
+provider.close
 ```
 
 ### Zip Provider Features
 
 ```crystal
-# Create or open existing zip archive (read/write)
-vfs = VFS.zip("myarchive.zip")
+# Create or open existing zip archive (read/write) with optional decompression quotas
+vfs = VFS.zip(
+  "myarchive.zip",
+  max_file_size: 10_485_760_i64,
+  max_total_bytes: 52_428_800_i64,
+)
 
 # Write files to zip
 vfs.file.write("/data.txt", "content")
@@ -241,15 +274,15 @@ content = vfs.file.read("/data.txt")
 vfs.dir.mkdir("/documents")
 
 # List contents
-vfs.dir.children("/")  # => ["data.txt", "config.json", "documents"]
+vfs.dir.children("/") # => ["data.txt", "config.json", "documents"]
 
-# Modifications are buffered - flush to write to disk
+# Modifications are buffered - flush to atomically write to disk
 provider = vfs.provider.as(VFS::ZipProvider)
 provider.flush
 
 # Read-only mode (prevents accidental modifications)
 vfs = VFS.zip("archive.zip", readonly: true)
-vfs.file.write("/new.txt", "data")  # Raises VFS::ReadOnlyError
+vfs.file.write("/new.txt", "data") # Raises VFS::ReadOnlyError
 ```
 
 ### Embedded Provider with vfs-embed
@@ -283,14 +316,14 @@ crystal build src/cli/vfs_embed.cr -o vfs-embed
 # Added 42 files to archive
 # Applying gzip compression...
 # Compressed 125000 bytes to 45000 bytes (64.0% reduction)
-# Writing 45000 bytes of embedded data at offset 2450000...
-# ✓ Successfully embedded 45000 bytes (v1, Gzip)
-#   Executable size: 2450000 -> 2495016 bytes (+45016 bytes)
+# ✓ Successfully embedded 45000 bytes (Gzip)
+#
+# Done! Run 'myapp' to use the embedded assets.
 ```
 
 **Step 3: Ship and run**
 ```bash
-./myapp  # Assets are embedded - works anywhere!
+./myapp # Assets are embedded - works anywhere!
 ```
 
 **Compression options:**
@@ -300,7 +333,7 @@ crystal build src/cli/vfs_embed.cr -o vfs-embed
 - `--compression=deflate` - Deflate compression
 
 **Re-embedding:**
-The vfs-embed tool detects existing embedded data and replaces it, making it safe to run multiple times during development.
+The `vfs-embed` tool detects existing embedded data and replaces it, making it safe to run multiple times during development.
 
 ## Development
 
@@ -344,7 +377,7 @@ MinIO Console is available at http://localhost:9001 (login: minioadmin / minioad
 
 ## Contributing
 
-1. Fork it (<https://github.com/Sequins-dev/crystal-vfs/fork>)
+1. Fork it (<https://github.com/virtual-io-cr/vfs/fork>)
 2. Create your feature branch (`git checkout -b my-new-feature`)
 3. Commit your changes (`git commit -am 'Add some feature'`)
 4. Push to the branch (`git push origin my-new-feature`)

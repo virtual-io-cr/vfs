@@ -1,9 +1,22 @@
 require "sync/rw_lock"
 
 module VFS
-  # MemoryProvider implements an in-memory filesystem.
-  # Safe default - won't touch the real filesystem.
-  # Thread/fiber-safe via Sync::RWLock and Atomic counters, with optional resource quotas.
+  # Concurrency-safe in-memory filesystem provider.
+  #
+  # Backed by `Sync::RWLock` and `Atomic` counters with support for symlinks,
+  # hard links (reference-counted inodes), permissions, timestamps, and optional
+  # resource quotas (`max_file_size`, `max_total_bytes`, `max_entries`).
+  #
+  # ```
+  # provider = VFS::MemoryProvider.new(
+  #   max_file_size: 1_048_576_i64,
+  #   max_total_bytes: 10_485_760_i64,
+  #   max_entries: 500,
+  # )
+  # vfs = VFS::FileSystem.new(provider)
+  # vfs.file.write("/hello.txt", "world")
+  # provider.total_bytes # => 5
+  # ```
   class MemoryProvider < Provider
     # In-memory file storage with reference counting for hard links
     private class MemFile
@@ -118,8 +131,13 @@ module VFS
       end
     end
 
+    # Maximum allowed size in bytes for any single file, or `nil` if unlimited.
     getter max_file_size : Int64?
+
+    # Maximum allowed combined byte size across all stored files, or `nil` if unlimited.
     getter max_total_bytes : Int64?
+
+    # Maximum allowed count of files, symlinks, and directories, or `nil` if unlimited.
     getter max_entries : Int32?
 
     @lock : Sync::RWLock
@@ -131,6 +149,7 @@ module VFS
     @next_inode : Atomic(UInt64)
     @total_bytes : Atomic(Int64)
 
+    # Creates an empty in-memory filesystem with optional resource quotas.
     def initialize(
       @max_file_size : Int64? = nil,
       @max_total_bytes : Int64? = nil,
@@ -148,6 +167,7 @@ module VFS
       @total_bytes = Atomic(Int64).new(0_i64)
     end
 
+    # Returns the current total number of file bytes stored in memory.
     def total_bytes : Int64
       @total_bytes.get
     end
@@ -464,6 +484,7 @@ module VFS
 
     # === PROTECTED / INTERNAL HELPERS ===
 
+    # :nodoc:
     protected def save_file(path : String, content : Bytes) : Nil
       if (max = @max_file_size) && content.size.to_i64 > max
         raise IO::Error.new("File size quota exceeded (max #{max} bytes)")

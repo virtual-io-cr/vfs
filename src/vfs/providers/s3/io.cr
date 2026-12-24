@@ -1,3 +1,4 @@
+# :nodoc:
 module VFS::S3
   PART_SIZE = 5 * 1024 * 1024 # 5MB - S3 minimum part size
 

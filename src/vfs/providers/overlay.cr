@@ -2,19 +2,35 @@ require "json"
 require "sync/rw_lock"
 
 module VFS
-  # OverlayProvider implements a classic overlay/union filesystem where writes go to
-  # an upper (writable) layer while reads fall back to a lower (read-only) layer.
+  # Union/overlay filesystem provider layering a writable `upper` provider over
+  # a read-only `lower` provider.
   #
-  # This is similar to Docker's overlay filesystem and Linux OverlayFS, supporting:
-  # - Copy-on-write semantics for modifications
-  # - Whiteouts to hide deleted files in the lower layer
-  # - Opaque directories that completely mask lower layer contents
+  # Similar to Linux OverlayFS, supporting:
+  # - Copy-on-write semantics when modifying lower-layer files
+  # - Whiteouts to hide deleted lower-layer files and directories
+  # - Opaque directories that completely mask lower-layer children
   # - Directory entry merging across layers
+  # - Optional JSON persistence of whiteout/opaque metadata via `metadata_path`
+  #
+  # ```
+  # upper = VFS::MemoryProvider.new
+  # lower = VFS::LocalProvider.new("/etc/defaults")
+  # vfs = VFS.overlay(upper, lower)
+  #
+  # vfs.file.read("/app.conf")              # reads from lower
+  # vfs.file.write("/app.conf", "override") # writes to upper
+  # ```
   class OverlayProvider < Provider
-    MAX_CACHE_SIZE    = 4096
-    MAX_SYMLINK_DEPTH =   40
+    # :nodoc:
+    MAX_CACHE_SIZE = 4096
 
+    # :nodoc:
+    MAX_SYMLINK_DEPTH = 40
+
+    # Writable upper-layer provider.
     getter upper : Provider
+
+    # Read-only lower-layer provider.
     getter lower : Provider
 
     @lock : Sync::RWLock
@@ -28,13 +44,16 @@ module VFS
     # Directories that completely hide lower layer contents
     @opaque_dirs : Set(String)
 
-    # Optional path to persist whiteouts/opaque metadata
+    # Optional path inside `#upper` where whiteout/opaque metadata is persisted as JSON.
     property metadata_path : String?
 
     # Bounded caches (only mutated under write lock; read safely under read lock)
     @whiteout_cache : Hash(String, Bool)
     @opaque_cache : Hash(String, Bool)
 
+    # Creates an overlay layering `upper` (read-write) over `lower` (read-only).
+    # If `metadata_path` is given and exists in `upper`, saved whiteouts and
+    # opaque directory markers are loaded automatically.
     def initialize(@upper : Provider, @lower : Provider, @metadata_path : String? = nil)
       @lock = Sync::RWLock.new
       @whiteouts = Set(String).new
@@ -682,6 +701,8 @@ module VFS
       end
     end
 
+    # Persists current whiteout and opaque-directory sets to `#metadata_path`
+    # inside `#upper`. No-op if `#metadata_path` is `nil`.
     def save_metadata : Nil
       return unless path = @metadata_path
 
@@ -695,7 +716,8 @@ module VFS
       @upper.write(path, json)
     end
 
-    # Mark directory as opaque (completely hides lower layer contents)
+    # Marks the directory at `path` as opaque so lower-layer entries beneath it
+    # are completely hidden.
     def mark_opaque(path : Path | String) : Nil
       key = normalize_path(path)
       @lock.write do
@@ -703,7 +725,8 @@ module VFS
       end
     end
 
-    # Flatten all layers into upper (optional utility method)
+    # Copies all visible lower-layer directories and files into `#upper` and
+    # clears whiteout/opaque tracking state.
     def flatten : Nil
       @lock.write do
         flatten_dir_unlocked("/")

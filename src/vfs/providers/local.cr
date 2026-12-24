@@ -1,9 +1,24 @@
 module VFS
-  # LocalProvider wraps Crystal's built-in File and Dir for local filesystem access.
-  # Supports optional root-jail sandboxing via `LocalProvider.new(root: "/path/to/jail")`.
+  # Local filesystem provider wrapping Crystal's built-in `::File` and `::Dir`.
+  #
+  # Optionally accepts a `root` directory to enforce a sandbox jail that blocks
+  # `..` path traversal, null bytes, and symlink escapes outside `root`.
+  #
+  # ```
+  # # Unrestricted local filesystem
+  # local = VFS::LocalProvider.new
+  #
+  # # Jailed to a canonical host directory
+  # jailed = VFS::LocalProvider.new("/tmp/sandbox")
+  # vfs = VFS::FileSystem.new(jailed)
+  # vfs.file.write("/notes.txt", "stays inside /tmp/sandbox")
+  # ```
   class LocalProvider < Provider
+    # Canonicalized root jail directory, or `nil` if unrestricted.
     getter root : String?
 
+    # Creates a `LocalProvider`. When `root` is provided, it must be an existing
+    # directory; all paths are resolved and verified within its canonical path.
     def initialize(root : String? = nil)
       if root
         validate_no_null_bytes!(root)

@@ -3,11 +3,22 @@ require "random/secure"
 require "sync/rw_lock"
 
 module VFS
-  # Provider for reading from and writing to ZIP archives.
-  # Supports both read-only and read-write modes.
-  # Thread/fiber-safe via Sync::RWLock; includes Zip-Slip and Zip-Bomb protection.
+  # Concurrency-safe provider for reading from and writing to ZIP archives.
+  #
+  # Supports both read-only and read-write modes, optional `auto_flush`,
+  # atomic temp-file replacement on `#flush` when backed by a `::File`, and
+  # Zip-Slip / Zip-Bomb protection via `max_file_size` and `max_total_bytes`.
+  #
+  # ```
+  # vfs = VFS.zip("archive.zip", max_file_size: 10_485_760_i64)
+  # vfs.file.write("/hello.txt", "world")
+  # vfs.provider.as(VFS::ZipProvider).flush
+  # ```
   class ZipProvider < Provider
+    # Maximum allowed uncompressed size in bytes per entry, or `nil` if unlimited.
     getter max_file_size : Int64?
+
+    # Maximum allowed total uncompressed bytes across the archive, or `nil` if unlimited.
     getter max_total_bytes : Int64?
 
     @lock : Sync::RWLock
@@ -27,6 +38,11 @@ module VFS
     @deleted_dirs : Set(String) = Set(String).new
     @pending_times : Hash(String, Time) = {} of String => Time
 
+    # Creates a `ZipProvider` backed by seekable `io`.
+    #
+    # Rejects entries containing null bytes or `..` path traversal segments
+    # (Zip-Slip) and enforces optional `max_file_size` / `max_total_bytes`
+    # decompression quotas (Zip-Bomb protection).
     def initialize(
       @io : IO,
       @readonly : Bool = false,
@@ -142,7 +158,7 @@ module VFS
       total
     end
 
-    # Store pending file change (called by WritableIO)
+    # :nodoc:
     protected def store_pending_file(path : String, content : Bytes)
       if (max_f = @max_file_size) && content.size.to_i64 > max_f
         raise IO::Error.new("File size quota exceeded (max #{max_f} bytes)")
@@ -590,7 +606,9 @@ module VFS
       raise NotImplementedError.new("ZIP files do not support temp directories")
     end
 
-    # Flush pending changes to the underlying IO (atomic temp-file rename for ::File)
+    # Flushes buffered modifications to the underlying IO.
+    # When backed by a `::File`, writes to a temporary file, calls `fsync`, and
+    # atomically renames over the original archive.
     def flush : Nil
       @lock.write do
         flush_unlocked
@@ -674,7 +692,8 @@ module VFS
       @modified = false
     end
 
-    # Explicitly flush and close the ZipProvider (idempotent)
+    # Flushes any pending modifications (unless read-only) and marks this
+    # provider closed. Idempotent.
     def close : Nil
       return if @closed.swap(true)
       @lock.write do
@@ -682,6 +701,7 @@ module VFS
       end
     end
 
+    # Returns `true` if `#close` has been called.
     def closed? : Bool
       @closed.get
     end

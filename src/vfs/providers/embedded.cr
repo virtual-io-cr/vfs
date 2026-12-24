@@ -4,14 +4,27 @@ require "compress/deflate"
 require "./zip"
 
 module VFS
-  # Provider for reading embedded assets from the executable binary.
-  # Uses post-build binary appending with trailer/offset technique.
-  # Read-only - delegates to ZipProvider internally.
+  # Read-only provider for assets embedded into the running executable binary
+  # using the `vfs-embed` CLI tool or `VFS::Embed.embed`.
+  #
+  # Reads a 16-byte trailer from the end of `Process.executable_path`,
+  # decompresses the embedded ZIP payload, and delegates to `ZipProvider`.
+  #
+  # ```
+  # vfs = VFS.embedded
+  # html = vfs.file.read("/index.html")
+  # ```
   class EmbeddedProvider < Provider
-    MAGIC        = "VFSEMBD".to_slice # 7 bytes
-    VERSION      = 0x01_u8
-    TRAILER_SIZE =      16 # 7 magic + 1 flags + 8 offset (8-byte aligned)
+    # :nodoc:
+    MAGIC = "VFSEMBD".to_slice # 7 bytes
 
+    # :nodoc:
+    VERSION = 0x01_u8
+
+    # :nodoc:
+    TRAILER_SIZE = 16 # 7 magic + 1 flags + 8 offset (8-byte aligned)
+
+    # Compression algorithm encoded in the embedded binary trailer.
     enum Compression : UInt8
       None    = 0
       Gzip    = 1
@@ -21,6 +34,8 @@ module VFS
 
     @zip_provider : ZipProvider
 
+    # Loads embedded assets from the current executable binary, enforcing
+    # optional `max_file_size` and `max_total_bytes` bounds during decompression.
     def initialize(max_file_size : Int64? = nil, max_total_bytes : Int64? = nil)
       exe_path = Process.executable_path
       raise "Cannot determine executable path" unless exe_path

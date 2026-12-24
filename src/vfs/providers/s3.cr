@@ -1,13 +1,41 @@
 require "./s3/*"
 
 module VFS
-  # S3Provider implements the Provider interface for Amazon S3 and S3-compatible storage.
+  # Amazon S3 and S3-compatible object storage provider (MinIO, RustFS, R2, etc.).
+  #
+  # Supports streaming Range GET reads, multipart uploads for large writes,
+  # pooled keep-alive HTTP connections, configurable connect/read/write
+  # timeouts, and optional `x-amz-meta-*` metadata storage (`#store_metadata=`)
+  # for `chmod` and `utime`.
+  #
+  # ```
+  # provider = VFS::S3Provider.new(
+  #   bucket: "my-bucket",
+  #   region: "us-east-1",
+  #   endpoint: "http://localhost:9000",
+  #   connect_timeout: 5.seconds,
+  #   read_timeout: 30.seconds,
+  #   write_timeout: 30.seconds,
+  # )
+  # vfs = VFS::FileSystem.new(provider)
+  # vfs.file.write("hello.txt", "from s3")
+  # provider.close
+  # ```
   class S3Provider < Provider
+    # When `true`, `chmod` and `utime` store permissions and timestamps in
+    # `x-amz-meta-vfs-*` object headers. Defaults to `false`.
     property? store_metadata : Bool = false
+
+    # Buffer size (in bytes) used for buffered Range GET reads. Defaults to 1 MiB.
     property read_buffer_size : Int32 = 1024 * 1024
 
     @client : S3::Client
 
+    # Creates an `S3Provider` for `bucket` in `region`.
+    #
+    # Credentials default to `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+    # when `access_key`/`secret_key` are omitted. Timeout options configure the
+    # underlying pooled `HTTP::Client` connections.
     def initialize(
       bucket : String,
       region : String = "us-east-1",
@@ -30,6 +58,7 @@ module VFS
       )
     end
 
+    # Closes all pooled keep-alive HTTP connections held by this provider.
     def close : Nil
       @client.close
     end
@@ -363,6 +392,7 @@ module VFS
       has_contents || has_prefixes
     end
 
+    # :nodoc:
     def count_children(key : String) : Array(String)
       prefix = key.chomp("/")
       prefix = prefix.empty? ? "" : prefix + "/"

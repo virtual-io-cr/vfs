@@ -1,41 +1,51 @@
 require "sync/rw_lock"
 
 module VFS
-  # Context mixin replaces File and Dir in the including scope with VFS-backed versions.
-  # This allows existing code using Crystal's File and Dir to work unchanged.
+  # Context mixin that replaces `File` and `Dir` in the including scope with
+  # VFS-backed versions, allowing existing code using Crystal's `File` and `Dir`
+  # to work unchanged.
   #
-  # Example:
   # ```
   # class MyApp
   #   include VFS::Context
-  #   with_vfs VFS.memory # Optional: configure provider (defaults to local)
+  #   with_vfs VFS.memory # Optional: configure class-level provider (defaults to VFS.local)
   #
   #   def self.load_config
-  #     File.read("config.json") # Uses VFS.memory, not ::File!
+  #     File.read("/config.json") # Uses VFS.memory, not ::File!
   #   end
   #
   #   def self.list_files
-  #     Dir.children(".") # Uses VFS.memory, not ::Dir!
+  #     Dir.children("/") # Uses VFS.memory, not ::Dir!
   #   end
   # end
   # ```
   #
-  # Top-level usage:
-  # ```
-  # include VFS::Context
-  # with_vfs VFS.memory
+  # Fiber-local overrides isolate concurrent fibers without mutating shared
+  # class state:
   #
-  # File.write("test.txt", "data") # Uses VFS, not ::File
+  # ```
+  # VFS::Context.with_vfs(VFS.memory) do
+  #   MyApp.vfs.file.write("/config.json", "{}")
+  #   MyApp.load_config # => "{}"
+  # end
   # ```
   module Context
     @@_fiber_vfs_lock = Sync::RWLock.new
     @@_fiber_vfs = {} of UInt64 => VFS::FileSystem
 
+    # Returns the fiber-local `VFS::FileSystem` override if active, or `nil`.
     def self.current_vfs? : VFS::FileSystem?
       @@_fiber_vfs_lock.read { @@_fiber_vfs[Fiber.current.object_id]? }
     end
 
-    # Fiber-local VFS override for scoped execution without cross-fiber races
+    # Sets `fs` as the fiber-local VFS override for the duration of the block,
+    # restoring the previous override (if any) when the block exits.
+    #
+    # ```
+    # VFS::Context.with_vfs(VFS.memory) do
+    #   # All VFS::Context-enabled classes in this fiber see this memory FS
+    # end
+    # ```
     def self.with_vfs(fs : VFS::FileSystem, &)
       fid = Fiber.current.object_id
       previous = @@_fiber_vfs_lock.write do

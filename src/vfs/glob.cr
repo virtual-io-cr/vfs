@@ -1,9 +1,24 @@
 module VFS
-  # VFS-native glob implementation using only VFS operations.
-  # No dependency on Dir.glob.
+  # VFS-native glob implementation using only VFS directory operations.
+  #
+  # Supports `*`, `?`, character classes, and recursive `**` patterns without
+  # touching the host filesystem's `::Dir.glob`.
+  #
+  # ```
+  # vfs = VFS.memory
+  # vfs.dir.mkdir_p("/app/src")
+  # vfs.file.write("/app/src/main.cr", "")
+  # VFS::Glob.glob(vfs, ["/app/**/*.cr"]) # => ["/app/src/main.cr"]
+  # ```
   module Glob
+    # Maximum recursion depth for `**` expansion.
     MAX_DEPTH = 128
 
+    # Evaluates `patterns` against `vfs` and returns sorted unique matching paths.
+    #
+    # Relative patterns are evaluated from `vfs.current_dir`. Dotfiles are
+    # skipped unless `match` includes `File::MatchOptions::DotFiles` or the
+    # pattern segment begins with `.`.
     def self.glob(vfs : FileSystem, patterns : Array(String),
                   match : File::MatchOptions = File::MatchOptions.glob_default,
                   follow_symlinks : Bool = false) : Array(String)

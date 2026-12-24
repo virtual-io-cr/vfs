@@ -2,6 +2,7 @@ require "http/client"
 require "uri"
 require "xml"
 
+# :nodoc:
 module VFS::S3
   # S3 HTTP client with AWS V4 signing and keep-alive connection pooling via Channel(HTTP::Client).
   class Client

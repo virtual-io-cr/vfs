@@ -2,6 +2,7 @@ require "openssl/hmac"
 require "digest/sha256"
 require "uri"
 
+# :nodoc:
 module VFS::S3
   # AWS Signature Version 4 signing implementation
   # https://docs.aws.amazon.com/general/latest/gr/signature-version-4.html

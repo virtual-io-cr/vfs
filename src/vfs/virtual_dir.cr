@@ -1,6 +1,15 @@
 module VFS
-  # VirtualDir wraps a directory handle and provides Dir instance methods.
-  # Includes Enumerable and Iterable for directory entry iteration.
+  # Wraps a directory handle and provides `Dir`-compatible instance methods.
+  #
+  # Includes `Enumerable(String)` and `Iterable(String)` for entry iteration.
+  #
+  # ```
+  # vfs = VFS.memory
+  # vfs.file.write("/a.txt", "")
+  # vfs.dir.open("/") do |dir|
+  #   dir.children # => ["a.txt"]
+  # end
+  # ```
   class VirtualDir
     include Enumerable(String)
     include Iterable(String)
