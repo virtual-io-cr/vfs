@@ -1,8 +1,9 @@
 require "random/secure"
 
 module VFS
-  # Read-only error for write operations on read-only filesystems
+  # Raised when attempting a mutating operation on a read-only filesystem provider.
   class ReadOnlyError < Exception
+    # Creates a `ReadOnlyError` describing the disallowed `operation` and optional `path`.
     def initialize(operation : String, path : String? = nil)
       if path
         super("Cannot #{operation}: #{path} (read-only filesystem)")
@@ -13,35 +14,56 @@ module VFS
   end
 
   # Abstract base class for filesystem providers.
-  # Providers implement ~14 essential primitives and get ~35+ methods with default implementations.
+  #
+  # Concrete providers implement the essential primitives (open, info, delete,
+  # rename, metadata, links, directories, and temp directory) and inherit
+  # high-level default implementations for convenience operations.
   abstract class Provider
     # === ESSENTIAL PRIMITIVES (must implement) ===
 
-    # Open a file and return an IO handle
+    # Opens the file at `path` with the given `mode` and returns an `IO` handle.
     abstract def open(path : Path | String, mode : String) : IO
 
-    # Get file metadata
+    # Returns metadata for `path`, raising if the entry does not exist.
     abstract def info(path : Path | String, follow_symlinks : Bool = true) : VFS::FileInfo
+
+    # Returns metadata for `path`, or `nil` if the entry does not exist.
     abstract def info?(path : Path | String, follow_symlinks : Bool = true) : VFS::FileInfo?
 
-    # File operations
+    # Deletes the file at `path`.
     abstract def delete_file(path : Path | String) : Nil
+
+    # Renames or moves `old_path` to `new_path`.
     abstract def rename(old_path : Path | String, new_path : Path | String) : Nil
+
+    # Changes the permission bits of `path` to `permissions`.
     abstract def chmod(path : Path | String, permissions : File::Permissions) : Nil
+
+    # Changes the owner (`uid`) and group (`gid`) of `path`.
     abstract def chown(path : Path | String, uid : Int, gid : Int) : Nil
+
+    # Sets the access (`atime`) and modification (`mtime`) timestamps of `path`.
     abstract def utime(path : Path | String, atime : Time, mtime : Time) : Nil
 
-    # Links
+    # Creates a hard link at `new_path` pointing to `old_path`.
     abstract def link(old_path : Path | String, new_path : Path | String) : Nil
+
+    # Creates a symbolic link at `new_path` pointing to `old_path`.
     abstract def symlink(old_path : Path | String, new_path : Path | String) : Nil
+
+    # Returns the target path of the symbolic link at `path`.
     abstract def readlink(path : Path | String) : String
 
-    # Directory operations
+    # Creates a directory at `path` with the given `mode` permissions.
     abstract def mkdir(path : Path | String, mode : File::Permissions) : Nil
+
+    # Removes the empty directory at `path`.
     abstract def rmdir(path : Path | String) : Nil
+
+    # Returns all entry names in the directory at `path` (including `.` and `..` when applicable).
     abstract def entries(path : Path | String) : Array(String)
 
-    # Environment (CWD is managed by FileSystem, not provider)
+    # Returns the default temporary directory path for this provider.
     abstract def temp_directory : String
 
     # === DEFAULT IMPLEMENTATIONS (can override for optimization) ===

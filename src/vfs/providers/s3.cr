@@ -377,6 +377,8 @@ module VFS
       Path.new(str).normalize.to_s.lstrip('/')
     end
 
+    # Returns `true` if `key` corresponds to the bucket root or an S3 prefix
+    # containing at least one object or common prefix.
     def directory?(key : String) : Bool
       normalized = normalize_key(key)
       return true if normalized.empty? || normalized == "/"

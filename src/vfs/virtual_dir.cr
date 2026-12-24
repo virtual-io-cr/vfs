@@ -20,9 +20,11 @@ module VFS
     @pos : Int32 = 0
     @closed : Bool = false
 
+    # Creates a new `VirtualDir` handle for `path` backed by `dir_proxy`.
     def initialize(@path : String, @dir_proxy : DirProxy)
     end
 
+    # Returns the directory path this handle was opened on.
     getter path : String
 
     # Get all entries (cached)

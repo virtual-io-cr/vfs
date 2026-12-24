@@ -1,20 +1,48 @@
 module VFS
-  # FileInfo provides file metadata similar to File::Info but works with virtual filesystems.
-  # Compatible with File::Info interface for most common operations.
+  # File metadata similar to `File::Info` for virtual filesystems.
+  #
+  # Compatible with the standard `File::Info` interface for common metadata
+  # queries and identity comparisons across VFS providers.
+  #
+  # ```
+  # vfs = VFS.memory
+  # vfs.file.write("/hello.txt", "world")
+  # info = vfs.file.info("/hello.txt")
+  # info.file? # => true
+  # info.size  # => 5
+  # ```
   struct FileInfo
+    # Type of the filesystem entry (file, directory, symlink, etc.).
     getter type : File::Type
+
+    # POSIX permission bits of the entry.
     getter permissions : File::Permissions
+
+    # Size of the entry in bytes.
     getter size : Int64
+
+    # Last modification timestamp of the entry.
     getter modification_time : Time
+
+    # Platform-specific file flags.
     getter flags : File::Flags
+
+    # Owner identifier (typically numeric UID as a string).
     getter owner_id : String
+
+    # Group identifier (typically numeric GID as a string).
     getter group_id : String
-    # For same_file? comparison - populated by LocalProvider
+
+    # Inode number for `same_file?` comparison (populated by `LocalProvider`).
     getter inode : UInt64?
+
+    # Device identifier for `same_file?` comparison (populated by `LocalProvider`).
     getter device : UInt64?
-    # Path for reliable same_file? comparison when inode/device not available
+
+    # Normalized path used for `same_file?` comparison when inode/device are unavailable.
     getter path : String?
 
+    # Creates a new `FileInfo` with the given metadata fields.
     def initialize(
       @type : File::Type,
       @permissions : File::Permissions,
@@ -45,15 +73,17 @@ module VFS
       )
     end
 
-    # Convenience methods matching File::Info
+    # Returns `true` if this entry is a regular file.
     def file? : Bool
       @type.file?
     end
 
+    # Returns `true` if this entry is a directory.
     def directory? : Bool
       @type.directory?
     end
 
+    # Returns `true` if this entry is a symbolic link.
     def symlink? : Bool
       @type.symlink?
     end
