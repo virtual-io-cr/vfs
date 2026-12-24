@@ -2,61 +2,98 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: "Test & Bench (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
 
     steps:
-    - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Start RustFS (S3-compatible server)
-      run: |
-        docker run -d --name rustfs \
-          -p 9000:9000 \
-          -e RUSTFS_ACCESS_KEY=minioadmin \
-          -e RUSTFS_SECRET_KEY=minioadmin \
-          rustfs/rustfs:latest /data
+      - name: Start RustFS (S3-compatible server on Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          docker run -d --name rustfs \
+            -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=minioadmin \
+            -e RUSTFS_SECRET_KEY=minioadmin \
+            rustfs/rustfs:latest /data
+          for i in {1..30}; do
+            if curl -sf http://localhost:9000/health || curl -s -o /dev/null http://localhost:9000/; then
+              echo "RustFS is ready"
+              break
+            fi
+            sleep 1
+          done
 
-        for i in {1..30}; do
-          if curl -sf http://localhost:9000/health || curl -s -o /dev/null http://localhost:9000/; then
-            echo "RustFS is ready"
-            break
-          fi
-          echo "Waiting for RustFS... ($i/30)"
-          sleep 1
-        done
+      - name: Install Crystal 1.22.3
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: "1.22.3"
 
-    - name: Install Crystal
-      uses: crystal-lang/install-crystal@v1
-      with:
-        crystal: latest
+      - name: Install shard dependencies
+        run: shards install
 
-    - name: Install dependencies
-      run: shards install
+      - name: Setup S3 test bucket (Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_DEFAULT_REGION: us-east-1
+        run: aws --endpoint-url http://localhost:9000 s3 mb s3://vfs-test || true
 
-    - name: Setup S3 test bucket
-      env:
-        AWS_ACCESS_KEY_ID: minioadmin
-        AWS_SECRET_ACCESS_KEY: minioadmin
-        AWS_DEFAULT_REGION: us-east-1
-      run: |
-        aws --endpoint-url http://localhost:9000 s3 mb s3://vfs-test || true
+      - name: Check Crystal code formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: crystal tool format --check src spec benchmark
 
-    - name: Run specs
-      env:
-        VFS_S3_TEST_BUCKET: vfs-test
-        VFS_S3_ENDPOINT: http://localhost:9000
-        AWS_ACCESS_KEY_ID: minioadmin
-        AWS_SECRET_ACCESS_KEY: minioadmin
-        AWS_REGION: us-east-1
-      run: crystal spec -v
+      - name: Check Crystal API docs generation
+        if: matrix.os == 'ubuntu-latest'
+        run: crystal docs -o /tmp/docs-check && rm -rf /tmp/docs-check
 
-    - name: Check formatting
-      run: crystal tool format --check
+      - name: Run crystal spec (standard, with S3 on Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          VFS_S3_TEST_BUCKET: vfs-test
+          VFS_S3_ENDPOINT: http://localhost:9000
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_REGION: us-east-1
+        run: crystal spec --verbose
+
+      - name: Run crystal spec (-Dexecution_context, with S3 on Linux x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          VFS_S3_TEST_BUCKET: vfs-test
+          VFS_S3_ENDPOINT: http://localhost:9000
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_REGION: us-east-1
+        run: crystal spec -Dexecution_context --verbose
+
+      - name: Run crystal spec (standard)
+        if: matrix.os != 'ubuntu-latest'
+        run: crystal spec --verbose
+
+      - name: Run crystal spec (-Dexecution_context)
+        if: matrix.os != 'ubuntu-latest'
+        run: crystal spec -Dexecution_context --verbose
+
+      - name: Run release benchmark (--release --no-debug -Dexecution_context)
+        run: |
+          crystal run benchmark/generate_test_data.cr
+          crystal build --release --no-debug -Dexecution_context benchmark/benchmark.cr -o /tmp/vfs-bench
+          /tmp/vfs-bench
 
   lint:
     runs-on: ubuntu-latest
@@ -64,18 +101,7 @@ jobs:
       contents: read
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install Crystal
-      uses: crystal-lang/install-crystal@v1
-      with:
-        crystal: latest
-
-    - name: Install dependencies
-      run: shards install
-
-    - name: Check formatting
-      run: crystal tool format --check
-
-    - name: Run Ameba
-      uses: docker://ghcr.io/crystal-ameba/ameba
+      - name: Run Ameba
+        uses: docker://ghcr.io/crystal-ameba/ameba

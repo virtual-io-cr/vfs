@@ -1,6 +1,5 @@
 name: vfs
-version: 0.1.0
-
+version: 1.0.0
 description: |
   Virtual filesystem utilities for Crystal, providing a common interface for
   working with local and (optionally) remote or in-memory filesystem backends.
@@ -10,11 +9,13 @@ authors:
 
 license: MIT
 
-crystal: '>= 1.18.2'
+homepage: https://github.com/virtual-io-cr/vfs
+
+crystal: '>= 1.22.0'
 
 repository: https://github.com/virtual-io-cr/vfs
 
-documentation: https://github.com/virtual-io-cr/vfs#readme
+documentation: https://virtual-io-cr.github.io/vfs
 
 dependencies:
   logit:
