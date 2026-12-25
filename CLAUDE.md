@@ -65,11 +65,11 @@ VFS provides drop-in replacements for Crystal's `File` and `Dir` classes that ca
 
 All in `src/vfs/providers/`:
 
-- **`MemoryProvider`** - In-memory filesystem with inode-based hard links
-- **`LocalProvider`** - Wraps real `::File` and `::Dir`
+- **`MemoryProvider`** - In-memory filesystem. Paths map to reference-counted inodes (`memory/node.cr`), which open handles (`memory/handle.cr`) share
+- **`LocalProvider`** - Wraps real `::File` and `::Dir`. With a root, all operations go through `Jail` (`local/jail.cr`), which resolves paths by directory handle (`local/walk.cr`). Never pass a jailed path to `::File` or `::Dir`
 - **`S3Provider`** - S3/MinIO with streaming multipart uploads and range reads
 - **`ZipProvider`** - Read/write zip archives
-- **`OverlayProvider`** - Union mount with copy-on-write (upper + lower layers)
+- **`OverlayProvider`** - Union mount with copy-on-write (upper + lower layers). Read handles in the lower layer (`overlay/lower_handle.cr`) move to the upper one on copy-up
 - **`EmbeddedProvider`** - Reads assets embedded into binary via `vfs-embed` CLI
 
 ### Provider Capability Detection
