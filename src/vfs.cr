@@ -2,6 +2,7 @@ require "logit"
 
 require "./vfs/version"
 require "./vfs/file_info"
+require "./vfs/open_mode"
 require "./vfs/provider"
 require "./vfs/virtual_file"
 require "./vfs/virtual_dir"

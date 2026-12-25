@@ -22,6 +22,12 @@ module VFS
     # === ESSENTIAL PRIMITIVES (must implement) ===
 
     # Opens the file at `path` with the given `mode` and returns an `IO` handle.
+    #
+    # Modes are those of `File.open`, plus `"x"` and `"x+"` (optionally with
+    # `b`), which create a file for writing, or for reading and writing, and
+    # raise `File::AlreadyExistsError` if anything exists at `path`, including
+    # a symbolic link. Checking and creating are one atomic step. Providers for
+    # which `#supports_exclusive_create?` is false raise for these modes.
     abstract def open(path : Path | String, mode : String) : IO
 
     # Returns metadata for `path`, raising if the entry does not exist.
@@ -99,6 +105,11 @@ module VFS
 
     # Indicates whether this provider supports chown (change ownership)
     def supports_chown? : Bool
+      false
+    end
+
+    # Indicates whether `#open` supports the exclusive modes `"x"` and `"x+"`
+    def supports_exclusive_create? : Bool
       false
     end
 
@@ -361,8 +372,12 @@ module VFS
     # Create a temporary file
     def tempfile(prefix : String? = nil, suffix : String? = nil, *, dir : String? = nil, encoding = nil, invalid = nil) : IO
       dir ||= temp_directory
-      filename = tempname(prefix, suffix, dir: dir)
-      open(filename, "w+")
+      loop do
+        filename = tempname(prefix, suffix, dir: dir)
+        return open(filename, supports_exclusive_create? ? "x+" : "w+")
+      rescue File::AlreadyExistsError
+        # Try another name.
+      end
     end
 
     # Generate a temporary filename
