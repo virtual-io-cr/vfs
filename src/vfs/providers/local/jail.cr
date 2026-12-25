@@ -233,7 +233,7 @@ module VFS
       raise ::File::AccessDeniedError.new("Symlink target escapes root jail", file: target) unless path
       components(path)
       locate(path, follow: true) { }
-    rescue ex : ::File::AccessDeniedError
+    rescue ::File::AccessDeniedError
       raise ::File::AccessDeniedError.new("Symlink target escapes root jail", file: target)
     rescue ::File::Error
       # A dangling link is fine.
