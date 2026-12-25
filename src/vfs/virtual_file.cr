@@ -85,10 +85,11 @@ module VFS
 
     # === FILE-SPECIFIC METHODS ===
 
-    # Returns the current byte size of this file.
+    # Returns the current byte size of this file. Like `#info`, this works for a
+    # file that was renamed or deleted since, if the provider's handles do.
     @[Logit::Log(log_return: false)]
     def size : Int64
-      @file_proxy.size(@path)
+      info.size
     end
 
     # Truncates or zero-extends the file to `size` bytes.
@@ -103,10 +104,11 @@ module VFS
       end
     end
 
-    # Returns `VFS::FileInfo` metadata for this file.
+    # Returns `VFS::FileInfo` metadata for this file. Providers whose handles do
+    # not refer to the file itself look it up by path.
     @[Logit::Log(log_return: false)]
     def info : VFS::FileInfo
-      @file_proxy.info(@path)
+      FileInfo.of_handle?(@handle, @path) || @file_proxy.info(@path)
     end
 
     # === FILESYSTEM-MODIFYING INSTANCE METHODS ===

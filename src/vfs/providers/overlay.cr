@@ -1,5 +1,8 @@
 require "json"
 require "sync/rw_lock"
+require "weak_ref"
+require "../open_mode"
+require "./overlay/lower_handle"
 
 module VFS
   # Union/overlay filesystem provider layering a writable `upper` provider over
@@ -11,6 +14,10 @@ module VFS
   # - Opaque directories that completely mask lower-layer children
   # - Directory entry merging across layers
   # - Optional JSON persistence of whiteout/opaque metadata via `metadata_path`
+  #
+  # Open handles of a file see each other's writes and survive renaming and
+  # deleting it, provided that those of the upper layer do. This includes files
+  # opened for reading while they were still in the lower layer.
   #
   # ```
   # upper = VFS::MemoryProvider.new
@@ -51,6 +58,9 @@ module VFS
     @whiteout_cache : Hash(String, Bool)
     @opaque_cache : Hash(String, Bool)
 
+    # Open handles of files that have not been copied to the upper layer.
+    @lower_handles = {} of String => Array(WeakRef(LowerHandle))
+
     # Creates an overlay layering `upper` (read-write) over `lower` (read-only).
     # If `metadata_path` is given and exists in `upper`, saved whiteouts and
     # opaque directory markers are loaded automatically.
@@ -68,68 +78,58 @@ module VFS
 
     def open(path : Path | String, mode : String) : IO
       key = normalize_path(path)
-
-      case mode
-      when "r", "rb"
-        @lock.read { open_readonly_unlocked(key, mode) }
-      when "w", "wb"
-        @lock.write { open_writeonly_unlocked(key, mode) }
-      when "a", "ab"
-        @lock.write { open_append_unlocked(key, mode) }
-      when "r+", "r+b", "rb+"
-        @lock.write { open_readwrite_existing_unlocked(key, mode) }
-      when "w+", "w+b", "wb+"
-        @lock.write { open_readwrite_truncate_unlocked(key, mode) }
-      when "a+", "a+b", "ab+"
-        @lock.write { open_readwrite_append_unlocked(key, mode) }
-      else
-        raise ArgumentError.new("Unknown mode: #{mode}")
+      parsed = OpenMode.parse(mode)
+      @lock.write do
+        if parsed.exclusive?
+          open_exclusive_unlocked(key, mode)
+        elsif parsed.write?
+          open_for_write_unlocked(resolve_links_unlocked(key), mode, parsed)
+        else
+          open_readonly_unlocked(resolve_links_unlocked(key), mode)
+        end
       end
     end
 
     private def open_readonly_unlocked(key : String, mode : String) : IO
       return @upper.open(key, mode) if @upper.exists?(key)
       raise File::NotFoundError.new("File not found", file: key) if whited_out_unlocked?(key)
-      return @lower.open(key, mode) if @lower.exists?(key)
-      raise File::NotFoundError.new("File not found", file: key)
+      raise File::NotFoundError.new("File not found", file: key) unless @lower.exists?(key)
+      handle = LowerHandle.new(@lower.open(key, mode), key)
+      handles = @lower_handles[key] ||= [] of WeakRef(LowerHandle)
+      handles.reject! { |reference| reference.value.nil? || reference.value.try(&.closed?) }
+      handles << WeakRef.new(handle)
+      handle
     end
 
-    private def open_writeonly_unlocked(key : String, mode : String) : IO
-      prepare_for_write_unlocked(key)
-      @upper.open(key, mode)
-    end
-
-    private def open_append_unlocked(key : String, mode : String) : IO
-      prepare_for_write_unlocked(key)
-      ensure_in_upper_for_write_unlocked(key)
-      @upper.open(key, mode)
-    end
-
-    private def open_readwrite_existing_unlocked(key : String, mode : String) : IO
-      raise File::NotFoundError.new("File not found", file: key) unless exists_unlocked?(key)
-      copy_to_upper_unlocked(key) unless @upper.exists?(key)
-      @upper.open(key, mode)
-    end
-
-    private def open_readwrite_truncate_unlocked(key : String, mode : String) : IO
-      prepare_for_write_unlocked(key)
-      @upper.open(key, mode)
-    end
-
-    private def open_readwrite_append_unlocked(key : String, mode : String) : IO
-      prepare_for_write_unlocked(key)
-      ensure_in_upper_for_write_unlocked(key)
-      @upper.open(key, mode)
-    end
-
-    private def prepare_for_write_unlocked(key : String) : Nil
+    private def open_exclusive_unlocked(key : String, mode : String) : IO
+      raise File::AlreadyExistsError.new("File exists", file: key) if lookup_unlocked(key)
       ensure_parent_dirs_unlocked(key)
+      io = @upper.open(key, mode)
       remove_whiteout_unlocked(key)
+      io
     end
 
-    private def ensure_in_upper_for_write_unlocked(key : String) : Nil
-      unless @upper.exists?(key)
-        copy_to_upper_unlocked(key) if exists_in_lower?(key)
+    private def open_for_write_unlocked(key : String, mode : String, parsed : OpenMode) : IO
+      in_lower = !@upper.exists?(key) && !whited_out_unlocked?(key) && @lower.exists?(key)
+      unless parsed.create? || in_lower || exists_unlocked?(key)
+        raise File::NotFoundError.new("File not found", file: key)
+      end
+
+      ensure_parent_dirs_unlocked(key)
+      copy_to_upper_unlocked(key) if in_lower && !parsed.truncate?
+      io = @upper.open(key, mode)
+      # Only now, or a failure would bring back a deleted file.
+      remove_whiteout_unlocked(key)
+      move_lower_handles_unlocked(key) if in_lower && parsed.truncate?
+      io
+    end
+
+    # Lets handles opened from the lower layer continue with the copy of their
+    # file that has just been made in the upper layer.
+    private def move_lower_handles_unlocked(key : String) : Nil
+      @lower_handles.delete(key).try &.each do |reference|
+        handle = reference.value
+        handle.move(@upper.open(key, "r")) if handle && !handle.closed?
       end
     end
 
@@ -144,6 +144,11 @@ module VFS
       @lock.read do
         info_unlocked?(key, follow_symlinks, Set(String).new, 0)
       end
+    end
+
+    # Attributes of the entry at *key* itself, which may be a symbolic link.
+    private def lookup_unlocked(key : String) : VFS::FileInfo?
+      info_unlocked?(key, false, Set(String).new, 0)
     end
 
     private def info_unlocked?(
@@ -193,13 +198,9 @@ module VFS
       key = normalize_path(path)
 
       @lock.write do
-        raise File::NotFoundError.new("File not found", file: key) unless exists_unlocked?(key)
-
-        @upper.delete_file(key) if @upper.exists?(key)
-
-        if exists_in_lower?(key)
-          add_whiteout_unlocked(key)
-        end
+        raise File::NotFoundError.new("File not found", file: key) unless lookup_unlocked(key)
+        @upper.delete_file(key) if entry_in?(@upper, key)
+        add_whiteout_unlocked(key) if entry_in?(@lower, key)
       end
     end
 
@@ -209,33 +210,47 @@ module VFS
       return if old_key == new_key
 
       @lock.write do
-        raise File::NotFoundError.new("File not found", file: old_key) unless exists_unlocked?(old_key)
+        source = lookup_unlocked(old_key)
+        raise File::NotFoundError.new("File not found", file: old_key) unless source
+        next rename_directory_unlocked(old_key, new_key) if source.directory?
+        raise File::Error.new("Is a directory", file: new_key) if lookup_unlocked(new_key).try(&.directory?)
 
-        if directory_unlocked?(old_key)
-          rename_directory_unlocked(old_key, new_key)
-          return
-        end
-
+        # Copied to its old path first and renamed once it is complete, so that
+        # a file at the new path is replaced rather than overwritten.
+        materialize_unlocked(old_key)
         ensure_parent_dirs_unlocked(new_key)
+        @upper.rename(old_key, new_key)
         remove_whiteout_unlocked(new_key)
-
-        if @upper.exists?(old_key)
-          @upper.rename(old_key, new_key)
-
-          if exists_in_lower?(old_key)
-            add_whiteout_unlocked(old_key)
-          end
-        else
-          copy_to_upper_at_unlocked(old_key, new_key)
-          add_whiteout_unlocked(old_key)
-        end
+        @lower_handles.delete(new_key)
+        add_whiteout_unlocked(old_key) if entry_in?(@lower, old_key)
       end
+    end
+
+    # Makes sure that the visible file or symbolic link *key* is in the upper layer.
+    private def materialize_unlocked(key : String) : Nil
+      return if entry_in?(@upper, key)
+      if @lower.symlink?(key)
+        ensure_parent_dirs_unlocked(key)
+        @upper.symlink(@lower.readlink(key), key)
+      else
+        copy_to_upper_unlocked(key)
+      end
+    end
+
+    # Whether *layer* has an entry at *key*, even if it is a dangling link.
+    private def entry_in?(layer : Provider, key : String) : Bool
+      !layer.info?(key, follow_symlinks: false).nil?
     end
 
     private def rename_directory_unlocked(old_key : String, new_key : String) : Nil
       raise File::Error.new("Cannot rename root directory", file: old_key) if old_key == "/"
       if new_key.starts_with?("#{old_key}/")
         raise File::Error.new("Cannot rename directory into itself", file: old_key)
+      end
+
+      if existing = lookup_unlocked(new_key)
+        raise File::Error.new("Not a directory", file: new_key) unless existing.directory?
+        raise File::Error.new("Target directory not empty", file: new_key) unless children_unlocked(new_key).empty?
       end
 
       ensure_parent_dirs_unlocked(new_key)
@@ -275,25 +290,11 @@ module VFS
         src_child = src_dir == "/" ? "/#{name}" : "#{src_dir}/#{name}"
         dst_child = dst_dir == "/" ? "/#{name}" : "#{dst_dir}/#{name}"
 
-        if directory_unlocked?(src_child)
+        if lookup_unlocked(src_child).try(&.directory?)
           copy_dir_tree_to_upper_unlocked(src_child, dst_child)
-        elsif symlink_in_overlay_unlocked?(src_child)
-          target = readlink_unlocked(src_child)
-          @upper.symlink(target, dst_child)
-        elsif @upper.exists?(src_child)
-          src_io = @upper.open(src_child, "r")
-          begin
-            dst_io = @upper.open(dst_child, "w")
-            begin
-              IO.copy(src_io, dst_io)
-            ensure
-              dst_io.close
-            end
-          ensure
-            src_io.close
-          end
         else
-          copy_to_upper_at_unlocked(src_child, dst_child)
+          materialize_unlocked(src_child)
+          @upper.rename(src_child, dst_child)
         end
       end
     end
@@ -313,6 +314,7 @@ module VFS
     def chmod(path : Path | String, permissions : File::Permissions) : Nil
       key = normalize_path(path)
       @lock.write do
+        key = resolve_links_unlocked(key)
         raise File::NotFoundError.new("File not found", file: key) unless exists_unlocked?(key)
         copy_to_upper_unlocked(key) unless @upper.exists?(key)
         @upper.chmod(key, permissions)
@@ -322,6 +324,7 @@ module VFS
     def chown(path : Path | String, uid : Int, gid : Int) : Nil
       key = normalize_path(path)
       @lock.write do
+        key = resolve_links_unlocked(key)
         raise File::NotFoundError.new("File not found", file: key) unless exists_unlocked?(key)
         copy_to_upper_unlocked(key) unless @upper.exists?(key)
         @upper.chown(key, uid, gid)
@@ -331,6 +334,7 @@ module VFS
     def utime(path : Path | String, atime : Time, mtime : Time) : Nil
       key = normalize_path(path)
       @lock.write do
+        key = resolve_links_unlocked(key)
         raise File::NotFoundError.new("File not found", file: key) unless exists_unlocked?(key)
         copy_to_upper_unlocked(key) unless @upper.exists?(key)
         @upper.utime(key, atime, mtime)
@@ -345,10 +349,12 @@ module VFS
 
       @lock.write do
         raise File::NotFoundError.new("File not found", file: old_key) unless exists_unlocked?(old_key)
+        raise File::AlreadyExistsError.new("File exists", file: new_key) if lookup_unlocked(new_key)
+        old_key = resolve_links_unlocked(old_key)
         copy_to_upper_unlocked(old_key) unless @upper.exists?(old_key)
         ensure_parent_dirs_unlocked(new_key)
-        remove_whiteout_unlocked(new_key)
         @upper.link(old_key, new_key)
+        remove_whiteout_unlocked(new_key)
       end
     end
 
@@ -358,9 +364,10 @@ module VFS
       new_key = normalize_path(new_path)
 
       @lock.write do
+        raise File::AlreadyExistsError.new("File exists", file: new_key) if lookup_unlocked(new_key)
         ensure_parent_dirs_unlocked(new_key)
-        remove_whiteout_unlocked(new_key)
         @upper.symlink(target_str, new_key)
+        remove_whiteout_unlocked(new_key)
       end
     end
 
@@ -513,7 +520,9 @@ module VFS
       info_unlocked?(key, true, Set(String).new, 0).try(&.type.directory?) || false
     end
 
+    # Whether the lower layer's entry at *path*, if any, is hidden.
     private def whited_out_unlocked?(path : String) : Bool
+      return true if path != "/" && opaque_unlocked?(Path.new(path).dirname)
       cached = @whiteout_cache[path]?
       return cached unless cached.nil?
       compute_whiteout_unlocked(path)
@@ -564,6 +573,8 @@ module VFS
     end
 
     private def add_whiteout_unlocked(path : String) : Nil
+      # Whatever appears at this path later is a different file.
+      @lower_handles.delete(path)
       @whiteouts.add(path)
       if path != "/"
         parent = Path.new(path).parent.try(&.to_s) || "/"
@@ -624,34 +635,36 @@ module VFS
       end
     end
 
+    # Copies a file of the lower layer to the same path in the upper layer.
     private def copy_to_upper_unlocked(path : String) : Nil
-      copy_to_upper_at_unlocked(path, path)
+      raise File::NotFoundError.new("File not found in lower layer", file: path) unless @lower.exists?(path)
+      ensure_parent_dirs_unlocked(path)
+      begin
+        copy_content_unlocked(path)
+      rescue ex
+        # An incomplete copy would hide the original.
+        @upper.delete?(path)
+        raise ex
+      end
+      if info = @lower.info?(path)
+        @upper.chmod(path, info.permissions) rescue nil
+      end
+      move_lower_handles_unlocked(path)
     end
 
-    # Stream file from lower to upper via IO.copy (no full-file String buffering)
-    private def copy_to_upper_at_unlocked(src_path : String, dest_path : String) : Nil
-      if @lower.exists?(src_path)
-        ensure_parent_dirs_unlocked(dest_path)
-
-        src_io = @lower.open(src_path, "r")
+    # Streams the content, so the file is never held in memory as a whole.
+    private def copy_content_unlocked(path : String) : Nil
+      source = @lower.open(path, "r")
+      begin
+        target = @upper.open(path, "w")
         begin
-          dst_io = @upper.open(dest_path, "w")
-          begin
-            IO.copy(src_io, dst_io)
-          ensure
-            dst_io.close
-          end
+          IO.copy(source, target)
         ensure
-          src_io.close
+          target.close
         end
-
-        if info = @lower.info?(src_path)
-          @upper.chmod(dest_path, info.permissions) rescue nil
-        end
-        return
+      ensure
+        source.close
       end
-
-      raise File::NotFoundError.new("File not found in lower layer", file: src_path)
     end
 
     private def ensure_parent_dirs_unlocked(path : String) : Nil
@@ -669,6 +682,19 @@ module VFS
     private def merged_directory_unlocked?(path : String) : Bool
       return false if whited_out_unlocked?(path) || opaque_unlocked?(path)
       @lower.directory?(path)
+    end
+
+    # Follows symbolic links at *path* itself across both layers. A link whose
+    # target does not exist here is left to the layer it is in.
+    private def resolve_links_unlocked(path : String) : String
+      resolved = path
+      MAX_SYMLINK_DEPTH.times do
+        unless symlink_in_overlay_unlocked?(resolved)
+          return lookup_unlocked(resolved) ? resolved : path
+        end
+        resolved = resolve_symlink_unlocked(resolved)
+      end
+      raise File::Error.new("Too many levels of symbolic links", file: path)
     end
 
     private def resolve_symlink_unlocked(path : String) : String
@@ -768,6 +794,10 @@ module VFS
 
     def supports_hard_links? : Bool
       @upper.supports_hard_links?
+    end
+
+    def supports_exclusive_create? : Bool
+      @upper.supports_exclusive_create?
     end
 
     def supports_chmod? : Bool

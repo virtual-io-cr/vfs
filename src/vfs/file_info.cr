@@ -73,6 +73,21 @@ module VFS
       )
     end
 
+    # :nodoc:
+    # Attributes of the open file behind *handle*, whatever path it has by now,
+    # or nil if the handle cannot tell.
+    def self.of_handle?(handle : IO, path : String) : FileInfo?
+      return if handle.closed?
+      case handle
+      when ::File
+        stat = uninitialized LibC::Stat
+        return unless LibC.fstat(handle.fd, pointerof(stat)) == 0
+        from_file_info(File::Info.new(stat), inode: stat.st_ino.to_u64!, device: stat.st_dev.to_u64!, path: path)
+      when MemoryHandle then handle.info(path)
+      when LowerHandle  then handle.info?
+      end
+    end
+
     # Returns `true` if this entry is a regular file.
     def file? : Bool
       @type.file?
