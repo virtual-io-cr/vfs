@@ -1,8 +1,17 @@
+require "./local/jail"
+
 module VFS
   # Local filesystem provider wrapping Crystal's built-in `::File` and `::Dir`.
   #
   # Optionally accepts a `root` directory to enforce a sandbox jail that blocks
   # `..` path traversal, null bytes, and symlink escapes outside `root`.
+  #
+  # The jail holds against concurrent changes: every path is walked one directory
+  # handle at a time without letting the operating system follow symbolic links,
+  # and the operation is carried out relative to the last handle. Replacing a
+  # directory or file with a symbolic link at any moment makes an operation fail
+  # at worst, but never takes it outside `root`. What `root` itself and its parent
+  # directories refer to is trusted.
   #
   # ```
   # # Unrestricted local filesystem
@@ -14,153 +23,146 @@ module VFS
   # vfs.file.write("/notes.txt", "stays inside /tmp/sandbox")
   # ```
   class LocalProvider < Provider
-    # Canonicalized root jail directory, or `nil` if unrestricted.
-    getter root : String?
+    @jail : Jail?
 
     # Creates a `LocalProvider`. When `root` is provided, it must be an existing
-    # directory; all paths are resolved and verified within its canonical path.
+    # directory; all paths are resolved beneath its canonical path.
     def initialize(root : String? = nil)
       if root
         validate_no_null_bytes!(root)
-        canonical = ::File.realpath(root)
-        raise File::Error.new("Root path is not a directory", file: root) unless ::File.directory?(canonical)
-        @root = canonical
-      else
-        @root = nil
+        raise File::Error.new("Root path is not a directory", file: root) unless ::File.directory?(::File.realpath(root))
+        @jail = Jail.new(root)
       end
     end
 
-    # === PRIMITIVES (delegate to File/Dir) ===
+    # Canonicalized root jail directory, or `nil` if unrestricted.
+    def root : String?
+      @jail.try(&.root)
+    end
+
+    # === PRIMITIVES (delegate to File/Dir, or to the jail) ===
 
     def open(path : Path | String, mode : String) : IO
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File.new(resolved, mode)
+      path = checked(path)
+      if jail = @jail
+        jail.open(path, mode)
+      elsif mode.starts_with?('x')
+        flags = OpenMode.parse(mode).flags | LibC::O_CLOEXEC
+        permissions = ::File::DEFAULT_CREATE_PERMISSIONS.value.to_i32
+        fd = LocalFile.descriptor("Error opening file with mode '#{mode}'", path) { LibC.open(path, flags, permissions) }
+        LocalFile.wrap(fd, path, mode)
+      else
+        ::File.new(path, mode)
+      end
     end
 
     def info(path : Path | String, follow_symlinks : Bool = true) : VFS::FileInfo
-      resolved = resolve_path(path, follow_final_symlink: follow_symlinks)
-      real_info = ::File.info(resolved, follow_symlinks: follow_symlinks)
-
-      stat = uninitialized LibC::Stat
-      result = if follow_symlinks
-                 LibC.stat(resolved, pointerof(stat))
-               else
-                 LibC.lstat(resolved, pointerof(stat))
-               end
-
-      inode = result == 0 ? stat.st_ino.to_u64 : nil
-      device = result == 0 ? stat.st_dev.to_u64 : nil
-
-      VFS::FileInfo.from_file_info(
-        real_info,
-        inode: inode,
-        device: device,
-        path: path.to_s
-      )
+      info?(path, follow_symlinks) ||
+        raise File::NotFoundError.new("Unable to get file info: No such file or directory", file: path.to_s)
     end
 
     def info?(path : Path | String, follow_symlinks : Bool = true) : VFS::FileInfo?
-      resolved = resolve_path(path, follow_final_symlink: follow_symlinks)
-
-      if real_info = ::File.info?(resolved, follow_symlinks: follow_symlinks)
-        stat = uninitialized LibC::Stat
-        result = if follow_symlinks
-                   LibC.stat(resolved, pointerof(stat))
-                 else
-                   LibC.lstat(resolved, pointerof(stat))
-                 end
-
-        return if result != 0
-
-        VFS::FileInfo.from_file_info(
-          real_info,
-          inode: stat.st_ino.to_u64,
-          device: stat.st_dev.to_u64,
-          path: path.to_s
-        )
+      path = checked(path)
+      if jail = @jail
+        stat = jail.stat?(path, follow_symlinks)
+      else
+        stat = stat?(path, follow_symlinks)
       end
+      return unless stat
+      VFS::FileInfo.from_file_info(
+        ::File::Info.new(stat),
+        inode: stat.st_ino.to_u64!,
+        device: stat.st_dev.to_u64!,
+        path: path
+      )
     end
 
     def delete_file(path : Path | String) : Nil
-      resolved = resolve_path(path, follow_final_symlink: false)
-      ::File.delete(resolved)
+      path = checked(path)
+      (jail = @jail) ? jail.delete(path) : ::File.delete(path)
     end
 
     def rename(old_path : Path | String, new_path : Path | String) : Nil
-      resolved_old = resolve_path(old_path, follow_final_symlink: false)
-      resolved_new = resolve_path(new_path, follow_final_symlink: false)
-      ::File.rename(resolved_old, resolved_new)
+      old_path, new_path = checked(old_path), checked(new_path)
+      (jail = @jail) ? jail.rename(old_path, new_path) : ::File.rename(old_path, new_path)
     end
 
     def chmod(path : Path | String, permissions : File::Permissions) : Nil
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File.chmod(resolved, permissions)
+      path = checked(path)
+      (jail = @jail) ? jail.chmod(path, permissions) : ::File.chmod(path, permissions)
     end
 
     def chown(path : Path | String, uid : Int, gid : Int) : Nil
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File.chown(resolved, uid, gid)
+      path = checked(path)
+      (jail = @jail) ? jail.chown(path, uid, gid) : ::File.chown(path, uid, gid)
     end
 
     def utime(path : Path | String, atime : Time, mtime : Time) : Nil
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File.utime(atime, mtime, resolved)
+      path = checked(path)
+      (jail = @jail) ? jail.utime(path, atime, mtime) : ::File.utime(atime, mtime, path)
     end
 
     def link(old_path : Path | String, new_path : Path | String) : Nil
-      resolved_old = resolve_path(old_path, follow_final_symlink: true)
-      resolved_new = resolve_path(new_path, follow_final_symlink: false)
-      ::File.link(resolved_old, resolved_new)
+      old_path, new_path = checked(old_path), checked(new_path)
+      (jail = @jail) ? jail.link(old_path, new_path) : ::File.link(old_path, new_path)
     end
 
     def symlink(old_path : Path | String, new_path : Path | String) : Nil
-      target_str = old_path.to_s
-      validate_no_null_bytes!(target_str)
-      resolved_new = resolve_path(new_path, follow_final_symlink: false)
-
-      if root = @root
-        validate_symlink_target_in_root!(target_str, resolved_new, root)
-      end
-
-      ::File.symlink(target_str, resolved_new)
+      target, new_path = checked(old_path), checked(new_path)
+      (jail = @jail) ? jail.symlink(target, new_path) : ::File.symlink(target, new_path)
     end
 
     def readlink(path : Path | String) : String
-      resolved = resolve_path(path, follow_final_symlink: false)
-      ::File.readlink(resolved)
+      path = checked(path)
+      (jail = @jail) ? jail.readlink(path) : ::File.readlink(path)
     end
 
-    def mkdir(path : Path | String, mode : File::Permissions) : Nil
-      resolved = resolve_path(path, follow_final_symlink: false)
-      ::Dir.mkdir(resolved, mode.value.to_i32)
-    end
-
-    def rmdir(path : Path | String) : Nil
-      resolved = resolve_path(path, follow_final_symlink: false)
-      ::Dir.delete(resolved)
-    end
-
-    def entries(path : Path | String) : Array(String)
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::Dir.entries(resolved)
-    end
-
-    def temp_directory : String
-      if root = @root
-        tmp = ::File.join(root, "tmp")
-        ::Dir.mkdir_p(tmp) unless ::Dir.exists?(tmp)
-        "/tmp"
-      else
-        ::Dir.tempdir
+    # Resolves symbolic links. With a `root`, the result is relative to it.
+    def realpath(path : Path | String) : String
+      return super unless jail = @jail
+      path = checked(path)
+      begin
+        jail.realpath(path)
+      rescue File::NotFoundError
+        Path.posix("/").join(path).normalize.to_s
       end
     end
 
-    # Delegate tempfile creation to Crystal's File.tempfile (respecting root jail)
+    def mkdir(path : Path | String, mode : File::Permissions) : Nil
+      path = checked(path)
+      (jail = @jail) ? jail.mkdir(path, mode) : ::Dir.mkdir(path, mode.value.to_i32)
+    end
+
+    def rmdir(path : Path | String) : Nil
+      path = checked(path)
+      (jail = @jail) ? jail.rmdir(path) : ::Dir.delete(path)
+    end
+
+    def entries(path : Path | String) : Array(String)
+      path = checked(path)
+      (jail = @jail) ? jail.entries(path) : ::Dir.entries(path)
+    end
+
+    def temp_directory : String
+      return ::Dir.tempdir unless @jail
+      mkdir_p("/tmp")
+      "/tmp"
+    end
+
+    # Creates a temporary file only its owner can access. As with Crystal's
+    # `File.tempfile`, the `#path` of the returned file is a path of the host.
     def tempfile(prefix : String? = nil, suffix : String? = nil, *, dir : String? = nil, encoding = nil, invalid = nil) : IO
       dir ||= temp_directory
-      resolved_dir = resolve_path(dir, follow_final_symlink: true)
-      ::Dir.mkdir_p(resolved_dir) if @root && !::Dir.exists?(resolved_dir)
-      ::File.tempfile(prefix, suffix, dir: resolved_dir, encoding: encoding, invalid: invalid)
+      unless jail = @jail
+        return ::File.tempfile(prefix, suffix, dir: checked(dir), encoding: encoding, invalid: invalid)
+      end
+      mkdir_p(dir)
+      loop do
+        path = checked(tempname(prefix, suffix, dir: dir))
+        return jail.open(path, "x+", File::Permissions.new(0o600), encoding, invalid)
+      rescue File::AlreadyExistsError
+        # Try another name.
+      end
     end
 
     # === PIPE AND SYNC ===
@@ -186,18 +188,18 @@ module VFS
     # === PERMISSION CHECKS (override for accurate system checks) ===
 
     def executable?(path : Path | String) : Bool
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File::Info.executable?(resolved)
+      path = checked(path)
+      (jail = @jail) ? jail.accessible?(path, LibC::X_OK) : ::File::Info.executable?(path)
     end
 
     def readable?(path : Path | String) : Bool
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File::Info.readable?(resolved)
+      path = checked(path)
+      (jail = @jail) ? jail.accessible?(path, LibC::R_OK) : ::File::Info.readable?(path)
     end
 
     def writable?(path : Path | String) : Bool
-      resolved = resolve_path(path, follow_final_symlink: true)
-      ::File::Info.writable?(resolved)
+      path = checked(path)
+      (jail = @jail) ? jail.accessible?(path, LibC::W_OK) : ::File::Info.writable?(path)
     end
 
     # === FILE LOCKING (delegate to real File handle) ===
@@ -248,147 +250,23 @@ module VFS
       true
     end
 
-    # === ROOT JAIL & PATH VALIDATION HELPERS ===
+    def supports_exclusive_create? : Bool
+      true
+    end
 
     private def validate_no_null_bytes!(path : String) : Nil
       raise ArgumentError.new("Path contains null byte") if path.includes?('\0')
     end
 
-    private def inside_root?(real_path : String, root : String) : Bool
-      real_path == root || real_path.starts_with?("#{root}/")
+    private def checked(path : Path | String) : String
+      path.to_s.tap { |string| validate_no_null_bytes!(string) }
     end
 
-    private def resolve_path(path : Path | String, *, follow_final_symlink : Bool = true) : String
-      str = path.to_s
-      validate_no_null_bytes!(str)
-
-      root = @root
-      return str unless root
-
-      # Lexically normalize against virtual root, rejecting any ".." escape above root
-      parts = [] of String
-      str.split('/').each do |seg|
-        next if seg.empty? || seg == "."
-        if seg == ".."
-          if parts.empty?
-            raise File::AccessDeniedError.new("Path escapes root jail", file: str)
-          end
-          parts.pop
-        else
-          parts << seg
-        end
-      end
-
-      candidate = parts.empty? ? root : ::File.join(root, parts.join('/'))
-
-      if follow_final_symlink
-        if ::File.info?(candidate, follow_symlinks: false)
-          begin
-            real = ::File.realpath(candidate)
-            unless inside_root?(real, root)
-              raise File::AccessDeniedError.new("Path escapes root jail via symlink", file: str)
-            end
-            real
-          rescue File::NotFoundError
-            # Broken symlink at candidate: verify parent and symlink target stay in root
-            verify_ancestors_in_root!(::File.dirname(candidate), root, str)
-            if ::File.symlink?(candidate)
-              target = ::File.readlink(candidate)
-              validate_symlink_target_in_root!(target, candidate, root)
-            end
-            candidate
-          end
-        else
-          verify_ancestors_in_root!(::File.dirname(candidate), root, str)
-          candidate
-        end
-      else
-        if candidate != root
-          verify_ancestors_in_root!(::File.dirname(candidate), root, str)
-        end
-        candidate
-      end
-    end
-
-    private def verify_ancestors_in_root!(start_path : String, root : String, original : String) : Nil
-      cur = start_path
-      loop do
-        if ::File.info?(cur, follow_symlinks: false)
-          begin
-            real = ::File.realpath(cur)
-            unless inside_root?(real, root)
-              raise File::AccessDeniedError.new("Path escapes root jail via symlink", file: original)
-            end
-            return
-          rescue File::NotFoundError
-            if ::File.symlink?(cur)
-              target = ::File.readlink(cur)
-              validate_symlink_target_in_root!(target, cur, root)
-            end
-          end
-        end
-
-        return if cur == root
-        parent = ::File.dirname(cur)
-        break if parent == cur
-        cur = parent
-      end
-    end
-
-    private def validate_symlink_target_in_root!(target : String, link_path : String, root : String) : Nil
-      validate_no_null_bytes!(target)
-
-      if target.starts_with?('/')
-        normalized = Path.new(target).normalize.to_s
-        unless inside_root?(normalized, root)
-          raise File::AccessDeniedError.new("Symlink target escapes root jail", file: target)
-        end
-        if ::File.info?(normalized, follow_symlinks: false)
-          real = begin
-            ::File.realpath(normalized)
-          rescue File::NotFoundError
-            normalized
-          end
-          unless inside_root?(real, root)
-            raise File::AccessDeniedError.new("Symlink target escapes root jail", file: target)
-          end
-        end
-      else
-        # Relative target: resolve relative to link_path's parent
-        link_dir = ::File.dirname(link_path)
-        rel_dir = if link_dir == root
-                    ""
-                  elsif link_dir.starts_with?("#{root}/")
-                    link_dir[(root.bytesize + 1)..]
-                  else
-                    raise File::AccessDeniedError.new("Symlink location outside root jail", file: link_path)
-                  end
-
-        parts = rel_dir.empty? ? [] of String : rel_dir.split('/')
-        target.split('/').each do |seg|
-          next if seg.empty? || seg == "."
-          if seg == ".."
-            if parts.empty?
-              raise File::AccessDeniedError.new("Symlink target escapes root jail", file: target)
-            end
-            parts.pop
-          else
-            parts << seg
-          end
-        end
-
-        resolved_target = parts.empty? ? root : ::File.join(root, parts.join('/'))
-        if ::File.info?(resolved_target, follow_symlinks: false)
-          real = begin
-            ::File.realpath(resolved_target)
-          rescue File::NotFoundError
-            resolved_target
-          end
-          unless inside_root?(real, root)
-            raise File::AccessDeniedError.new("Symlink target escapes root jail", file: target)
-          end
-        end
-      end
+    private def stat?(path : String, follow : Bool) : LibC::Stat?
+      stat = uninitialized LibC::Stat
+      flags = follow ? 0 : LibVFSAt::AT_SYMLINK_NOFOLLOW
+      return stat if LibVFSAt.fstatat(LibC::AT_FDCWD, path, pointerof(stat), flags) == 0
+      raise File::Error.from_os_error("Unable to get file info", Errno.value, file: path) unless File::NotFoundError.os_error?(Errno.value)
     end
   end
 end
