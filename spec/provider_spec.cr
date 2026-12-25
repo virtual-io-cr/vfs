@@ -335,6 +335,43 @@ module ProviderSpecs
           provider.read("/aplus.txt").should eq("start end")
         end
 
+        it "creates a file exclusively with x modes" do
+          provider = block.call
+          next if provider.readonly?
+          unless provider.supports_exclusive_create?
+            expect_raises(ArgumentError) { provider.open("/exclusive.txt", "x") }
+            next
+          end
+          {"x", "xb", "x+", "x+b", "xb+"}.each_with_index do |mode, index|
+            path = "/exclusive#{index}.txt"
+            io = provider.open(path, mode)
+            # The name is taken before anything is written.
+            expect_raises(File::AlreadyExistsError) { provider.open(path, mode) }
+            io << "mine"
+            io.close
+            expect_raises(File::AlreadyExistsError) { provider.open(path, mode) }
+            provider.read(path).should eq("mine")
+          end
+          provider.mkdir("/exclusive_dir", File::Permissions.new(0o755))
+          expect_raises(File::AlreadyExistsError) { provider.open("/exclusive_dir", "x") }
+        end
+
+        it "does not follow a symlink in exclusive mode" do
+          provider = block.call
+          next if provider.readonly? || !provider.supports_symlinks?
+          provider.symlink("/missing.txt", "/dangling.txt")
+          expect_raises(File::AlreadyExistsError) { provider.open("/dangling.txt", "x") }
+          provider.exists?("/missing.txt").should be_false
+        end
+
+        it "rejects unknown modes" do
+          provider = block.call
+          next if provider.readonly?
+          {"", "z", "rx", "wbb", "w++"}.each do |mode|
+            expect_raises(Exception, /mode/) { provider.open("/mode.txt", mode) }
+          end
+        end
+
         it "handles binary data with read mode" do
           provider = block.call
           next if provider.readonly?
@@ -821,6 +858,10 @@ class LocalProviderWrapper < VFS::Provider
     @provider.supports_chown?
   end
 
+  def supports_exclusive_create? : Bool
+    @provider.supports_exclusive_create?
+  end
+
   def supports_locking? : Bool
     @provider.supports_locking?
   end
@@ -849,6 +890,26 @@ class LocalProviderWrapper < VFS::Provider
   # Forward fsync to wrapped provider
   def fsync(path : Path | String, handle : IO, flush_metadata = true) : Nil
     @provider.fsync(prefixed(path), handle, flush_metadata)
+  end
+end
+
+# A jail takes absolute link targets as paths of the host, while the shared
+# examples use paths of the provider.
+class JailedProviderWrapper < LocalProviderWrapper
+  def initialize(provider : VFS::LocalProvider, @root : String)
+    super(provider, "/")
+  end
+
+  def symlink(old_path : Path | String, new_path : Path | String) : Nil
+    @provider.symlink(@root + old_path.to_s, new_path)
+  end
+
+  def readlink(path : Path | String) : String
+    @provider.readlink(path).lchop(@root)
+  end
+
+  def temp_directory : String
+    @provider.temp_directory
   end
 end
 
@@ -941,6 +1002,14 @@ ProviderSpecs.test_provider("LocalProvider") do
   at_exit { FileUtils.rm_rf(test_path) }
 
   wrapped
+end
+
+# LocalProvider confined to a root directory
+ProviderSpecs.test_provider("LocalProvider (jailed)") do
+  root = File.join(Dir.tempdir, "vfs_jailed_#{Random::Secure.hex(6)}")
+  Dir.mkdir(root)
+  at_exit { FileUtils.rm_rf(root) }
+  JailedProviderWrapper.new(VFS::LocalProvider.new(root), root)
 end
 
 # ZipProvider in read-write mode

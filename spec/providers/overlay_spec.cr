@@ -1,5 +1,17 @@
 require "../spec_helper"
 
+# An overlay with an empty upper layer and *files* in the lower one.
+private def lower_overlay(files : Hash(String, String), & : VFS::MemoryProvider ->) : VFS::OverlayProvider
+  lower = VFS::MemoryProvider.new
+  files.each { |path, content| lower.write(path, content) }
+  yield lower
+  VFS::OverlayProvider.new(VFS::MemoryProvider.new, lower)
+end
+
+private def lower_overlay(files : Hash(String, String)) : VFS::OverlayProvider
+  lower_overlay(files) { }
+end
+
 describe VFS::OverlayProvider do
   describe "basic read/write operations" do
     it "reads from upper layer first" do
@@ -149,6 +161,110 @@ describe VFS::OverlayProvider do
       io.close
 
       upper.exists?("/file.txt").should be_true
+    end
+  end
+
+  describe "changes across layers" do
+    it "does not bring back a deleted file when it is created again" do
+      {"a", "a+", "x", "w"}.each do |mode|
+        overlay = lower_overlay({"/dir/file" => "old"})
+        overlay.delete_file("/dir/file")
+        io = overlay.open("/dir/file", mode)
+        io.print("new")
+        io.close
+        overlay.read("/dir/file").should eq("new")
+        overlay.lower.read("/dir/file").should eq("old")
+      end
+    end
+
+    it "does not bring back a deleted file when creating it fails" do
+      lower = VFS::MemoryProvider.new
+      lower.write("/file", "old")
+      overlay = VFS::OverlayProvider.new(VFS::MemoryProvider.new(max_entries: 1), lower)
+      overlay.delete_file("/file")
+      expect_raises(IO::Error, /quota/) { overlay.open("/file", "w") }
+      expect_raises(IO::Error, /quota/) { overlay.open("/file", "x") }
+      expect_raises(IO::Error, /quota/) { overlay.symlink("x", "/file") }
+      overlay.exists?("/file").should be_false
+    end
+
+    it "sees files of the lower layer in exclusive mode" do
+      overlay = lower_overlay({"/file" => "old"})
+      expect_raises(File::AlreadyExistsError) { overlay.open("/file", "x") }
+      expect_raises(File::AlreadyExistsError) { overlay.link("/file", "/file") }
+      expect_raises(File::AlreadyExistsError) { overlay.symlink("x", "/file") }
+      overlay.upper.exists?("/file").should be_false
+    end
+
+    it "keeps the original when copying it fails half way" do
+      lower = VFS::MemoryProvider.new
+      lower.write("/file", "0123456789")
+      overlay = VFS::OverlayProvider.new(VFS::MemoryProvider.new(max_file_size: 5_i64), lower)
+      expect_raises(IO::Error, /quota/) { overlay.open("/file", "a") }
+      overlay.read("/file").should eq("0123456789")
+    end
+
+    it "writes through symbolic links into the file they lead to" do
+      overlay = lower_overlay({"/file" => "old"}) { |lower| lower.symlink("file", "/link") }
+      overlay.write("/link", "+", mode: "a")
+      overlay.chmod("/link", File::Permissions.new(0o600))
+      overlay.symlink?("/link").should be_true
+      overlay.read("/file").should eq("old+")
+      overlay.info("/file").permissions.value.should eq(0o600)
+    end
+
+    it "renames and deletes symbolic links themselves" do
+      overlay = lower_overlay({"/dir/file" => "content"}) do |lower|
+        lower.symlink("dir", "/link")
+        lower.symlink("missing", "/dangling")
+      end
+      overlay.rename("/link", "/renamed")
+      overlay.readlink("/renamed").should eq("dir")
+      overlay.symlink?("/link").should be_false
+      overlay.read("/dir/file").should eq("content")
+      overlay.delete_file("/dangling")
+      overlay.symlink?("/dangling").should be_false
+    end
+
+    it "does not rename over something incompatible" do
+      overlay = lower_overlay({"/dir/file" => "a", "/other/file" => "b", "/file" => "c"})
+      expect_raises(File::Error, /directory/) { overlay.rename("/file", "/dir") }
+      expect_raises(File::Error, /directory/) { overlay.rename("/dir", "/file") }
+      expect_raises(File::Error, /not empty/) { overlay.rename("/dir", "/other") }
+      overlay.read("/other/file").should eq("b")
+    end
+
+    it "hides everything below a directory that was renamed and made again" do
+      overlay = lower_overlay({"/dir/file" => "content"})
+      overlay.rename("/dir", "/moved")
+      overlay.mkdir("/dir", File::Permissions.new(0o755))
+      overlay.children("/dir").should be_empty
+      overlay.exists?("/dir/file").should be_false
+      expect_raises(File::NotFoundError) { overlay.read("/dir/file") }
+      overlay.open("/dir/file", "x").close
+      overlay.read("/moved/file").should eq("content")
+    end
+
+    it "moves handles of the lower layer at the position they have" do
+      overlay = lower_overlay({"/file" => "one\ntwo\nthree\n"})
+      reader = overlay.open("/file", "r").as(VFS::LowerHandle)
+      closed = overlay.open("/file", "r")
+      closed.close
+      reader.gets.should eq("one")
+      overlay.write("/file", "four\n", mode: "a")
+      reader.gets.should eq("two")
+      reader.tell.should eq(8)
+      reader.gets_to_end.should eq("three\nfour\n")
+      reader.seek(-5, IO::Seek::End)
+      reader.gets.should eq("four")
+      reader.pos = 0
+      reader.read_byte.should eq('o'.ord)
+      reader.rewind
+      reader.flush
+      expect_raises(IO::Error) { reader.print("x") }
+      expect_raises(IO::Error) { reader.truncate }
+      reader.close
+      reader.closed?.should be_true
     end
   end
 
