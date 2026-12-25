@@ -8,7 +8,7 @@ A flexible, pluggable, concurrency-safe virtual file system abstraction for Crys
 
 - **Drop-in Replacement**: `vfs.file` and `vfs.dir` are one-to-one replacements for Crystal's `File` and `Dir` classes
 - **Fiber-Local Context Swapping**: Use `VFS::Context.with_vfs(fs) { ... }` to isolate filesystem providers per fiber without global state races
-- **Sandbox-Safe**: Optional root-jailing in `VFS.local(root)` (blocks `..` traversal, null bytes, and symlink escapes), configurable quotas (`max_file_size`, `max_total_bytes`, `max_entries`) in `VFS.memory` & `VFS.zip`, and Zip-Slip / Zip-Bomb protection
+- **Sandbox-Safe**: Optional root-jailing in `VFS.local(root)` (blocks `..` traversal, null bytes, and symlink escapes, also those of links swapped in while a path is resolved), configurable quotas (`max_file_size`, `max_total_bytes`, `max_entries`) in `VFS.memory` & `VFS.zip`, and Zip-Slip / Zip-Bomb protection
 - **High-Performance Concurrency**: Built with `Sync::RWLock`, `Atomic` counters, and `Channel`-pooled S3 connections (zero `Mutex`)
 - **Multiple Providers**: Memory, Local filesystem (optionally chroot-jailed), S3/RustFS/MinIO, Zip archives (read/write), Overlay (copy-on-write with whiteouts), Embedded
 - **Post-Build Embedding**: Embed compressed assets into binaries after compilation with the `vfs-embed` CLI tool
@@ -170,11 +170,33 @@ vfs.file.exists?("/data.txt") # => true
 vfs.file.size("/data.txt")    # => 7
 vfs.file.directory?("/")      # => true
 
+# Creating a file only if there is none yet, in one step (O_CREAT | O_EXCL)
+vfs.file.open("/app.lock", "x") { |f| f << "mine" }
+vfs.file.open("/app.lock", "x") { } # Raises File::AlreadyExistsError
+
 # Copying, moving, deleting
 vfs.file.copy("/data.txt", "/backup.txt")
 vfs.file.rename("/backup.txt", "/archive.txt")
 vfs.file.delete("/archive.txt")
 ```
+
+The exclusive modes are `x` and `x+`, each also with a `b`. All providers but S3 (which raises `ArgumentError`) and the read-only ones support them; `Provider#supports_exclusive_create?` tells.
+
+#### Open files
+
+With the memory, local and overlay providers an open file is the file itself, as on any POSIX system, and not a copy of it:
+
+- All handles of a file see each other's writes and truncation at once.
+- A handle keeps working after its file is renamed, replaced or deleted. Writing through it never brings a deleted file back.
+- Mode `w` creates or empties the file when it is opened, and `a` always writes at the current end.
+
+In an overlay this holds across the copy to the upper layer: handles opened for reading in the lower layer follow the file there.
+
+Zip and S3 handles are buffered instead: a reader sees the file as it was when opened, and a writer stores its content when it is closed.
+
+#### Root jail
+
+`VFS.local(root)` walks every path from the root one directory at a time, by directory handle and without following links in the kernel (`openat` with `O_NOFOLLOW`, and the other `*at` calls). Links are read and followed by the provider itself, never past the root. So another process that swaps directories for symlinks during an operation cannot make it leave the root. Hard links and mounts within the root are not checked, and the root itself is trusted.
 
 ### Directory Operations
 
