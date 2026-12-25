@@ -1,5 +1,15 @@
 require "../spec_helper"
 
+private def with_jail(&)
+  jail = ::File.join(::File.realpath(Dir.tempdir), "vfs_jail_#{Random::Secure.hex(6)}")
+  Dir.mkdir(jail)
+  begin
+    yield jail, VFS::LocalProvider.new(jail)
+  ensure
+    FileUtils.rm_rf(jail)
+  end
+end
+
 describe VFS::LocalProvider do
   describe "symlink edge cases" do
     it "handles broken symlinks" do
@@ -131,6 +141,172 @@ describe VFS::LocalProvider do
         end
       ensure
         FileUtils.rm_rf(base)
+      end
+    end
+  end
+
+  describe "links inside a root jail" do
+    it "resolves relative and absolute targets, also in the middle of a path" do
+      with_jail do |jail, provider|
+        provider.mkdir_p("/a/b/c")
+        provider.write("/a/b/file", "content")
+        provider.symlink("../b/./c/..", "/a/b/up")
+        provider.symlink("#{jail}/a", "/absolute2")
+        provider.symlink(jail, "/top")
+        provider.read("/a/b/up/file").should eq("content")
+        provider.read("/absolute2/b/up/../file").should eq("content")
+        provider.read("/top/absolute2/b/file").should eq("content")
+        provider.children("/top").sort!.should eq(["a", "absolute2", "top"])
+        provider.realpath("/top/absolute2/b/up/file").should eq("/a/b/file")
+        provider.realpath("/top").should eq("/")
+        provider.realpath("/missing/file").should eq("/missing/file")
+        provider.same?("/top/a/b/file", "/a/b/up/file", follow_symlinks: true).should be_true
+      end
+    end
+
+    it "accepts absolute targets that name the root as it was given" do
+      with_jail do |jail, _|
+        alias_path = "#{jail}.alias"
+        ::File.symlink(jail, alias_path)
+        begin
+          provider = VFS::LocalProvider.new(alias_path)
+          provider.write("/file", "content")
+          provider.symlink("#{alias_path}/file", "/link")
+          provider.read("/link").should eq("content")
+          # The original provider only knows the canonical root.
+          VFS::LocalProvider.new(jail).read("/link").should eq("content")
+        ensure
+          ::File.delete(alias_path)
+        end
+      end
+    end
+
+    it "creates the target of a dangling link inside the root" do
+      with_jail do |jail, provider|
+        provider.symlink("target", "/link")
+        provider.info?("/link").should be_nil
+        provider.write("/link", "content")
+        ::File.read("#{jail}/target").should eq("content")
+        provider.symlink?("/link").should be_true
+      end
+    end
+
+    it "rejects loops, missing parts, and files used as directories" do
+      with_jail do |_, provider|
+        provider.symlink("two", "/one")
+        provider.symlink("one", "/two")
+        provider.write("/file", "")
+        expect_raises(File::Error, /symbolic links/) { provider.read("/one") }
+        expect_raises(File::Error, /symbolic links/) { provider.info("/one/x") }
+        expect_raises(File::NotFoundError) { provider.read("/missing/x") }
+        expect_raises(File::NotFoundError) { provider.read("/file/x") }
+        provider.info?("/file/x").should be_nil
+      end
+    end
+
+    it "does not let a link climb above the root" do
+      with_jail do |jail, provider|
+        provider.mkdir("/dir", File::Permissions.new(0o755))
+        ::File.symlink("../../#{::File.basename(jail)}/dir", "#{jail}/dir/loop")
+        ::File.symlink("/", "#{jail}/slash")
+        ::File.symlink("#{jail}/../", "#{jail}/dotted")
+        {"/dir/loop", "/slash", "/dotted", "/slash/etc"}.each do |path|
+          expect_raises(File::AccessDeniedError) { provider.entries(path) }
+          expect_raises(File::AccessDeniedError) { provider.info?(path) }
+          expect_raises(File::AccessDeniedError) { provider.readable?(path) }
+        end
+        provider.delete_file("/slash")
+        provider.symlink?("/slash").should be_false
+      end
+    end
+
+    it "changes attributes of the target" do
+      with_jail do |_, provider|
+        provider.write("/file", "content")
+        provider.symlink("file", "/link")
+        provider.chmod("/link", File::Permissions.new(0o600))
+        provider.utime("/link", Time.unix(1), Time.unix(2))
+        provider.chown("/link", -1, -1)
+        info = provider.info("/file")
+        info.permissions.value.should eq(0o600)
+        info.modification_time.should eq(Time.unix(2))
+        info.same_file?(provider.info("/link")).should be_true
+        provider.link("/link", "/hard")
+        provider.info("/hard").same_file?(info).should be_true
+        provider.readable?("/link").should be_true
+        provider.writable?("/link").should be_true
+        provider.executable?("/link").should be_false
+        provider.executable?("/missing").should be_false
+      end
+    end
+
+    it "walks directories that can be searched but not listed" do
+      with_jail do |jail, provider|
+        provider.mkdir("/dir", File::Permissions.new(0o755))
+        provider.write("/dir/file", "content")
+        ::File.chmod("#{jail}/dir", 0o311)
+        begin
+          provider.read("/dir/file").should eq("content")
+        ensure
+          ::File.chmod("#{jail}/dir", 0o755)
+        end
+      end
+    end
+
+    it "leaves the root itself alone" do
+      with_jail do |jail, provider|
+        expect_raises(File::Error) { provider.rmdir("/") }
+        expect_raises(File::Error) { provider.delete_file("/") }
+        expect_raises(File::Error) { provider.rename("/", "/other") }
+        expect_raises(File::Error) { provider.mkdir("/", File::Permissions.new(0o755)) }
+        ::Dir.exists?(jail).should be_true
+      end
+    end
+
+    it "creates private tempfiles that cannot be placed outside" do
+      with_jail do |jail, provider|
+        file = provider.tempfile("a", "b", dir: "/deep/dir").as(::File)
+        file.close
+        ::File.dirname(file.path).should eq("#{jail}/deep/dir")
+        ::File.info(file.path).permissions.value.should eq(0o600)
+        expect_raises(File::AccessDeniedError) { provider.tempfile("../../../evil") }
+      end
+    end
+
+    it "does not leak descriptors" do
+      with_jail do |_, provider|
+        provider.mkdir_p("/a/b")
+        provider.write("/a/b/file", "")
+        provider.symlink("../b/file", "/a/b/link")
+        # The lowest free descriptor stays the same.
+        lowest = -> { file = ::File.open("/dev/null"); file.fd.tap { file.close } }
+        before = lowest.call
+        20.times do
+          provider.read("/a/b/link")
+          provider.info("/a/b/link")
+          provider.entries("/a/b")
+          provider.info?("/a/missing/x")
+          provider.entries("/a/b/file") rescue nil
+          provider.open("/a", "w") rescue nil
+        end
+        lowest.call.should eq(before)
+      end
+    end
+  end
+
+  describe "exclusive creation without a root" do
+    it "opens a new file with the usual permissions" do
+      with_jail do |directory, _|
+        provider = VFS::LocalProvider.new
+        file = provider.open("#{directory}/new", "x+").as(::File)
+        file.path.should eq("#{directory}/new")
+        file.print("content")
+        file.rewind
+        file.gets_to_end.should eq("content")
+        file.close
+        ::File.info("#{directory}/new").permissions.value.should eq(0o644)
+        expect_raises(File::NotFoundError) { provider.open("#{directory}/missing/new", "x") }
+        expect_raises(ArgumentError) { provider.open("#{directory}/a\0b", "x") }
       end
     end
   end
