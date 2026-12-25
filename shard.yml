@@ -1,5 +1,5 @@
 name: vfs
-version: 1.0.0
+version: 1.1.0
 description: |
   Virtual filesystem utilities for Crystal, providing a common interface for
   working with local and (optionally) remote or in-memory filesystem backends.
