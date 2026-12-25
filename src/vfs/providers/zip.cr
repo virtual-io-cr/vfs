@@ -1,6 +1,7 @@
 require "compress/zip"
 require "random/secure"
 require "sync/rw_lock"
+require "../open_mode"
 
 module VFS
   # Concurrency-safe provider for reading from and writing to ZIP archives.
@@ -8,6 +9,9 @@ module VFS
   # Supports both read-only and read-write modes, optional `auto_flush`,
   # atomic temp-file replacement on `#flush` when backed by a `::File`, and
   # Zip-Slip / Zip-Bomb protection via `max_file_size` and `max_total_bytes`.
+  #
+  # Files are held as a whole while they are open: a handle sees the content the
+  # file had when it was opened, and stores its own when flushed or closed.
   #
   # ```
   # vfs = VFS.zip("archive.zip", max_file_size: 10_485_760_i64)
@@ -118,10 +122,6 @@ module VFS
       p = Path.new(str).normalize.to_s
       p = "/" + p unless p.starts_with?('/')
       p == "" ? "/" : p
-    end
-
-    private def write_mode?(mode : String) : Bool
-      mode.includes?('w') || mode.includes?('a') || mode.includes?('+')
     end
 
     private def dir_exists_unlocked?(key : String) : Bool
@@ -275,12 +275,13 @@ module VFS
     def open(path : Path | String, mode : String) : IO
       key = normalize_path(path)
 
-      if write_mode?(mode)
+      parsed = OpenMode.parse(mode)
+      if parsed.write?
         raise VFS::ReadOnlyError.new("write", key) if @readonly
 
         # Serialize @io reads under write lock to protect seek cursor
         existing_content : Bytes? = nil
-        append_mode = mode.includes?('a')
+        append_mode = parsed.append?
 
         @lock.write do
           parent = File.dirname(key)
@@ -288,12 +289,20 @@ module VFS
             raise File::NotFoundError.new("Parent directory not found", file: parent)
           end
 
-          if append_mode || (mode.includes?('+') && !mode.includes?('w'))
+          if parsed.exclusive?
+            if file_exists_unlocked?(key) || dir_exists_unlocked?(key)
+              raise File::AlreadyExistsError.new("File exists", file: key)
+            end
+            # Takes the name now, before the handle stores any content.
+            @deleted_files.delete(key)
+            @pending_files[key] = Bytes.empty
+            @modified = true
+          elsif !parsed.truncate?
             if !@deleted_files.includes?(key) && (content = @pending_files[key]?)
               existing_content = content.dup
             elsif !@deleted_files.includes?(key) && (entry = @entries[key]?)
               existing_content = read_entry_bounded_unlocked(entry)
-            elsif mode.includes?('r')
+            elsif !parsed.create?
               raise File::NotFoundError.new("File not found", file: key)
             end
           end
@@ -714,6 +723,10 @@ module VFS
 
     def supports_permissions? : Bool
       false
+    end
+
+    def supports_exclusive_create? : Bool
+      !@readonly
     end
 
     def supports_temp_directory? : Bool
