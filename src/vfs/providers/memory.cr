@@ -1,4 +1,6 @@
 require "sync/rw_lock"
+require "../open_mode"
+require "./memory/handle"
 
 module VFS
   # Concurrency-safe in-memory filesystem provider.
@@ -6,6 +8,12 @@ module VFS
   # Backed by `Sync::RWLock` and `Atomic` counters with support for symlinks,
   # hard links (reference-counted inodes), permissions, timestamps, and optional
   # resource quotas (`max_file_size`, `max_total_bytes`, `max_entries`).
+  #
+  # Open handles behave as POSIX describes: all handles of a file share its
+  # content, writes are visible to the others at once, and a handle stays with
+  # its file when that is renamed, replaced, or deleted. The content of a deleted
+  # file is freed, and stops counting against `max_total_bytes`, when the last
+  # handle is closed.
   #
   # ```
   # provider = VFS::MemoryProvider.new(
@@ -18,209 +26,83 @@ module VFS
   # provider.total_bytes # => 5
   # ```
   class MemoryProvider < Provider
-    # In-memory file storage with reference counting for hard links
-    private class MemFile
-      property content : Bytes
-      property permissions : File::Permissions
-      property atime : Time
-      property mtime : Time
-      property link_count : Int32
-
-      def initialize(@content = Bytes.empty, @permissions = File::Permissions.new(0o644))
-        @atime = @mtime = Time.utc
-        @link_count = 1
-      end
-    end
-
-    # Wrapper IO for writing to memory
-    private class MemFileIO < IO
-      getter path : String
-
-      @buffer : IO::Memory
-      @provider : MemoryProvider
-      @max_file_size : Int64?
-      @closed : Atomic(Bool)
-
-      def initialize(@buffer : IO::Memory, @path : String, @provider : MemoryProvider, @max_file_size : Int64? = nil)
-        @closed = Atomic(Bool).new(false)
-      end
-
-      def read(slice : Bytes) : Int32
-        raise IO::Error.new("Closed stream") if @closed.get
-        @buffer.read(slice)
-      end
-
-      def write(slice : Bytes) : Nil
-        raise IO::Error.new("Closed stream") if @closed.get
-        if max = @max_file_size
-          projected = Math.max(@buffer.size.to_i64, @buffer.pos.to_i64 + slice.size.to_i64)
-          if projected > max
-            raise IO::Error.new("File size quota exceeded (max #{max} bytes)")
-          end
-        end
-        @buffer.write(slice)
-      end
-
-      def seek(offset : Int, whence : IO::Seek = IO::Seek::Set) : Nil
-        raise IO::Error.new("Closed stream") if @closed.get
-        @buffer.seek(offset, whence)
-      end
-
-      def pos : Int64
-        raise IO::Error.new("Closed stream") if @closed.get
-        @buffer.pos.to_i64
-      end
-
-      def pos=(value : Int) : Int
-        raise IO::Error.new("Closed stream") if @closed.get
-        @buffer.pos = value
-        value
-      end
-
-      def tell : Int64
-        pos
-      end
-
-      def rewind : Nil
-        raise IO::Error.new("Closed stream") if @closed.get
-        @buffer.rewind
-      end
-
-      def truncate(size : Int = 0) : Nil
-        raise IO::Error.new("Closed stream") if @closed.get
-        raise ArgumentError.new("Negative truncate size") if size < 0
-        target = size.to_i64
-        if (max = @max_file_size) && target > max
-          raise IO::Error.new("File size quota exceeded (max #{max} bytes)")
-        end
-
-        cur_pos = @buffer.pos
-        current = @buffer.to_slice
-        new_buf = IO::Memory.new
-        if target <= current.size
-          new_buf.write(current[0, target.to_i32]) if target > 0
-        else
-          new_buf.write(current) unless current.empty?
-          remaining = target - current.size
-          zeros = Bytes.new(Math.min(remaining, 8192_i64).to_i32, 0_u8)
-          while remaining > 0
-            chunk = Math.min(remaining, zeros.size.to_i64).to_i32
-            new_buf.write(zeros[0, chunk])
-            remaining -= chunk
-          end
-        end
-        new_buf.pos = Math.min(cur_pos.to_i64, target)
-        @buffer = new_buf
-        @provider.save_file(@path, @buffer.to_slice.dup)
-      end
-
-      def flush : Nil
-        raise IO::Error.new("Closed stream") if @closed.get
-        @buffer.flush
-        @provider.save_file(@path, @buffer.to_slice.dup)
-      end
-
-      def close : Nil
-        return if @closed.swap(true)
-        @provider.save_file(@path, @buffer.to_slice.dup)
-        @buffer.close
-      end
-
-      def closed? : Bool
-        @closed.get
-      end
-    end
-
     # Maximum allowed size in bytes for any single file, or `nil` if unlimited.
-    getter max_file_size : Int64?
+    def max_file_size : Int64?
+      @usage.max_file_size
+    end
 
     # Maximum allowed combined byte size across all stored files, or `nil` if unlimited.
-    getter max_total_bytes : Int64?
+    def max_total_bytes : Int64?
+      @usage.max_total_bytes
+    end
 
     # Maximum allowed count of files, symlinks, and directories, or `nil` if unlimited.
     getter max_entries : Int32?
 
     @lock : Sync::RWLock
-    @inodes : Hash(UInt64, MemFile)     # inode -> file data
-    @file_inodes : Hash(String, UInt64) # path -> inode (for hard links)
-    @symlinks : Hash(String, String)    # symlink path -> target
+    @files : Hash(String, MemoryNode) # path -> file (shared by hard links)
+    @symlinks : Hash(String, String)  # symlink path -> target
     @dirs : Set(String)
     @dir_children : Hash(String, Set(String))
     @next_inode : Atomic(UInt64)
-    @total_bytes : Atomic(Int64)
+    @usage : MemoryUsage
 
     # Creates an empty in-memory filesystem with optional resource quotas.
     def initialize(
-      @max_file_size : Int64? = nil,
-      @max_total_bytes : Int64? = nil,
+      max_file_size : Int64? = nil,
+      max_total_bytes : Int64? = nil,
       @max_entries : Int32? = nil,
     )
       @lock = Sync::RWLock.new
-      @inodes = {} of UInt64 => MemFile
-      @file_inodes = {} of String => UInt64
+      @files = {} of String => MemoryNode
       @symlinks = {} of String => String
       @dirs = Set(String).new
       @dirs.add("/") # Root always exists
       @dir_children = {} of String => Set(String)
       @dir_children["/"] = Set(String).new
       @next_inode = Atomic(UInt64).new(1_u64)
-      @total_bytes = Atomic(Int64).new(0_i64)
+      @usage = MemoryUsage.new(max_file_size, max_total_bytes)
     end
 
-    # Returns the current total number of file bytes stored in memory.
+    # Returns the current total number of file bytes stored in memory, including
+    # deleted files that are still open.
     def total_bytes : Int64
-      @total_bytes.get
+      @usage.total
     end
 
     # === PRIMITIVES ===
 
     def open(path : Path | String, mode : String) : IO
       key = normalize_path(path)
-      clean_mode = mode.delete('b')
+      parsed = OpenMode.parse(mode)
+      node = parsed.create? ? @lock.write { create_unlocked(key, parsed) } : @lock.read { find_unlocked(key) }
+      MemoryHandle.new(node, key, parsed)
+    end
 
-      case clean_mode
-      when "r"
-        @lock.read do
-          resolved_key = resolve_symlinks_unlocked(key)
-          inode_num = @file_inodes[resolved_key]?
-          raise File::NotFoundError.new("File not found", file: key) unless inode_num
-          mem_file = @inodes[inode_num]
-          IO::Memory.new(mem_file.content.dup, writable: false)
-        end
-      when "w", "w+"
-        resolved_key = @lock.write do
-          rk = resolve_symlinks_unlocked(key)
-          ensure_parent_dirs_unlocked(rk)
-          rk
-        end
-        buffer = IO::Memory.new
-        MemFileIO.new(buffer, resolved_key, self, @max_file_size)
-      when "a", "a+"
-        resolved_key, existing = @lock.write do
-          rk = resolve_symlinks_unlocked(key)
-          ensure_parent_dirs_unlocked(rk)
-          inode_num = @file_inodes[rk]?
-          data = inode_num ? @inodes[inode_num].content.dup : nil
-          {rk, data}
-        end
-        buffer = IO::Memory.new
-        buffer.write(existing) if existing
-        buffer.seek(0, IO::Seek::End)
-        MemFileIO.new(buffer, resolved_key, self, @max_file_size)
-      when "r+"
-        resolved_key, existing = @lock.read do
-          rk = resolve_symlinks_unlocked(key)
-          inode_num = @file_inodes[rk]?
-          raise File::NotFoundError.new("File not found", file: key) unless inode_num
-          {rk, @inodes[inode_num].content.dup}
-        end
-        buffer = IO::Memory.new
-        buffer.write(existing)
-        buffer.seek(0, IO::Seek::Set)
-        MemFileIO.new(buffer, resolved_key, self, @max_file_size)
+    # Returns an existing file with a reference added.
+    private def find_unlocked(key : String) : MemoryNode
+      node = @files[resolve_symlinks_unlocked(key)]?
+      raise File::NotFoundError.new("File not found", file: key) unless node
+      node.tap(&.retain)
+    end
+
+    # Returns the file to open with a reference added, creating it if necessary.
+    private def create_unlocked(key : String, mode : OpenMode) : MemoryNode
+      if mode.exclusive?
+        check_missing_unlocked!(key)
       else
-        raise ArgumentError.new("Unknown mode: #{mode}")
+        key = resolve_symlinks_unlocked(key)
       end
+      if node = @files[key]?
+        node.truncate(0) if mode.truncate?
+      else
+        raise File::Error.new("Is a directory", file: key) if @dirs.includes?(key)
+        ensure_parent_dirs_unlocked(key)
+        check_entry_quota_unlocked!(1)
+        node = @files[key] = MemoryNode.new(@next_inode.add(1_u64), @usage)
+        add_to_parent_unlocked(key)
+      end
+      node.tap(&.retain)
     end
 
     def info(path : Path | String, follow_symlinks : Bool = true) : VFS::FileInfo
@@ -244,10 +126,10 @@ module VFS
           return
         end
 
-        inode_num = @file_inodes[key]?
-        raise File::NotFoundError.new("File not found", file: key) unless inode_num
+        node = @files.delete(key)
+        raise File::NotFoundError.new("File not found", file: key) unless node
 
-        unlink_file_inode_unlocked(key, inode_num)
+        node.release
         remove_from_parent_unlocked(key)
       end
     end
@@ -260,6 +142,7 @@ module VFS
       @lock.write do
         # Handle symlink rename
         if target = @symlinks[old_key]?
+          raise File::Error.new("Is a directory", file: new_key) if @dirs.includes?(new_key)
           ensure_parent_dirs_unlocked(new_key)
           remove_existing_target_unlocked(new_key)
           @symlinks[new_key] = target
@@ -278,6 +161,9 @@ module VFS
           if @dirs.includes?(new_key) && !(@dir_children[new_key]?.try(&.empty?) != false)
             raise File::Error.new("Target directory not empty", file: new_key)
           end
+          if @files.has_key?(new_key) || @symlinks.has_key?(new_key)
+            raise File::Error.new("Not a directory", file: new_key)
+          end
 
           ensure_parent_dirs_unlocked(new_key)
           prefix = "#{old_key}/"
@@ -294,11 +180,11 @@ module VFS
           end
 
           # Move files under directory
-          files_to_move = @file_inodes.keys.select(&.starts_with?(prefix))
+          files_to_move = @files.keys.select(&.starts_with?(prefix))
           files_to_move.each do |file_path|
             new_file = "#{new_key}#{file_path[old_key.size..]}"
-            if inode = @file_inodes.delete(file_path)
-              @file_inodes[new_file] = inode
+            if node = @files.delete(file_path)
+              @files[new_file] = node
             end
           end
 
@@ -317,13 +203,14 @@ module VFS
         end
 
         # Handle file rename
-        inode_num = @file_inodes[old_key]?
-        raise File::NotFoundError.new("File not found", file: old_key) unless inode_num
+        node = @files[old_key]?
+        raise File::NotFoundError.new("File not found", file: old_key) unless node
+        raise File::Error.new("Is a directory", file: new_key) if @dirs.includes?(new_key)
 
         ensure_parent_dirs_unlocked(new_key)
         remove_existing_target_unlocked(new_key)
-        @file_inodes[new_key] = inode_num
-        @file_inodes.delete(old_key)
+        @files[new_key] = node
+        @files.delete(old_key)
 
         remove_from_parent_unlocked(old_key)
         add_to_parent_unlocked(new_key)
@@ -334,9 +221,9 @@ module VFS
       key = normalize_path(path)
       @lock.write do
         resolved_key = resolve_symlinks_unlocked(key)
-        inode_num = @file_inodes[resolved_key]?
-        raise File::NotFoundError.new("File not found", file: key) unless inode_num
-        @inodes[inode_num].permissions = permissions
+        node = @files[resolved_key]?
+        raise File::NotFoundError.new("File not found", file: key) unless node
+        node.permissions = permissions
       end
     end
 
@@ -348,11 +235,9 @@ module VFS
       key = normalize_path(path)
       @lock.write do
         resolved_key = resolve_symlinks_unlocked(key)
-        inode_num = @file_inodes[resolved_key]?
-        raise File::NotFoundError.new("File not found", file: key) unless inode_num
-        mem_file = @inodes[inode_num]
-        mem_file.atime = atime
-        mem_file.mtime = mtime
+        node = @files[resolved_key]?
+        raise File::NotFoundError.new("File not found", file: key) unless node
+        node.modified = mtime
       end
     end
 
@@ -362,14 +247,14 @@ module VFS
 
       @lock.write do
         resolved_old = resolve_symlinks_unlocked(old_key)
-        inode_num = @file_inodes[resolved_old]?
-        raise File::NotFoundError.new("File not found", file: old_key) unless inode_num
+        node = @files[resolved_old]?
+        raise File::NotFoundError.new("File not found", file: old_key) unless node
 
-        check_entry_quota_unlocked!(1) unless @file_inodes.has_key?(new_key)
+        check_missing_unlocked!(new_key)
+        check_entry_quota_unlocked!(1)
         ensure_parent_dirs_unlocked(new_key)
-        remove_existing_target_unlocked(new_key)
-        @file_inodes[new_key] = inode_num
-        @inodes[inode_num].link_count += 1
+        @files[new_key] = node
+        node.retain
         add_to_parent_unlocked(new_key)
       end
     end
@@ -380,7 +265,8 @@ module VFS
       new_key = normalize_path(new_path)
 
       @lock.write do
-        check_entry_quota_unlocked!(1) unless @symlinks.has_key?(new_key)
+        check_missing_unlocked!(new_key)
+        check_entry_quota_unlocked!(1)
         ensure_parent_dirs_unlocked(new_key)
         @symlinks[new_key] = target_str
         add_to_parent_unlocked(new_key)
@@ -399,7 +285,7 @@ module VFS
     def mkdir(path : Path | String, mode : File::Permissions) : Nil
       key = normalize_path(path)
       @lock.write do
-        raise File::AlreadyExistsError.new("Directory already exists", file: key) if @dirs.includes?(key)
+        check_missing_unlocked!(key)
         check_entry_quota_unlocked!(1)
         ensure_parent_dirs_unlocked(key)
         @dirs.add(key)
@@ -484,35 +370,9 @@ module VFS
 
     # === PROTECTED / INTERNAL HELPERS ===
 
-    # :nodoc:
-    protected def save_file(path : String, content : Bytes) : Nil
-      if (max = @max_file_size) && content.size.to_i64 > max
-        raise IO::Error.new("File size quota exceeded (max #{max} bytes)")
-      end
-
-      @lock.write do
-        if inode_num = @file_inodes[path]?
-          mem_file = @inodes[inode_num]
-          delta = content.size.to_i64 - mem_file.content.size.to_i64
-          if (max_total = @max_total_bytes) && (@total_bytes.get + delta) > max_total
-            raise IO::Error.new("Memory filesystem total size quota exceeded (max #{max_total} bytes)")
-          end
-          mem_file.content = content
-          mem_file.mtime = Time.utc
-          @total_bytes.add(delta)
-        else
-          check_entry_quota_unlocked!(1)
-          if (max_total = @max_total_bytes) && (@total_bytes.get + content.size.to_i64) > max_total
-            raise IO::Error.new("Memory filesystem total size quota exceeded (max #{max_total} bytes)")
-          end
-          inode_num = @next_inode.add(1_u64)
-          mem_file = MemFile.new(content: content)
-          mem_file.mtime = Time.utc
-          @inodes[inode_num] = mem_file
-          @file_inodes[path] = inode_num
-          @total_bytes.add(content.size.to_i64)
-          add_to_parent_unlocked(path)
-        end
+    private def check_missing_unlocked!(key : String) : Nil
+      if @files.has_key?(key) || @symlinks.has_key?(key) || @dirs.includes?(key)
+        raise File::AlreadyExistsError.new("File exists", file: key)
       end
     end
 
@@ -536,9 +396,8 @@ module VFS
         end
       end
 
-      if inode_num = @file_inodes[key]?
-        mem_file = @inodes[inode_num]
-        return create_file_info(mem_file, File::Type::File, key, inode_num)
+      if node = @files[key]?
+        return node.info(key)
       elsif @dirs.includes?(key)
         return create_dir_info(key)
       end
@@ -546,26 +405,14 @@ module VFS
       nil
     end
 
-    private def unlink_file_inode_unlocked(key : String, inode_num : UInt64) : Nil
-      mem_file = @inodes[inode_num]
-      mem_file.link_count -= 1
-      if mem_file.link_count <= 0
-        @total_bytes.sub(mem_file.content.size.to_i64)
-        @inodes.delete(inode_num)
-      end
-      @file_inodes.delete(key)
-    end
-
     private def remove_existing_target_unlocked(key : String) : Nil
-      if old_inode = @file_inodes[key]?
-        unlink_file_inode_unlocked(key, old_inode)
-      end
+      @files.delete(key).try(&.release)
       @symlinks.delete(key)
     end
 
     private def check_entry_quota_unlocked!(adding : Int32) : Nil
       if max = @max_entries
-        current = @file_inodes.size + @symlinks.size + @dirs.size
+        current = @files.size + @symlinks.size + @dirs.size
         if current + adding > max
           raise IO::Error.new("Memory filesystem entry quota exceeded (max #{max} entries)")
         end
@@ -611,6 +458,7 @@ module VFS
       parent_str = parent.to_s
       return if parent_str == "/"
       return if @dirs.includes?(parent_str)
+      raise File::NotFoundError.new("Not a directory", file: parent_str) if @files.has_key?(parent_str)
 
       ensure_parent_dirs_unlocked(parent_str)
       check_entry_quota_unlocked!(1)
@@ -634,21 +482,6 @@ module VFS
       @dir_children[parent_path]?.try(&.delete(basename))
     end
 
-    private def create_file_info(mem_file : MemFile, type : File::Type, path : String, inode : UInt64) : VFS::FileInfo
-      VFS::FileInfo.new(
-        type: type,
-        permissions: mem_file.permissions,
-        size: mem_file.content.size.to_i64,
-        modification_time: mem_file.mtime,
-        flags: File::Flags::None,
-        owner_id: "0",
-        group_id: "0",
-        inode: inode,
-        device: 0_u64,
-        path: path
-      )
-    end
-
     private def create_dir_info(path : String) : VFS::FileInfo
       VFS::FileInfo.new(
         type: File::Type::Directory,
@@ -669,6 +502,10 @@ module VFS
     end
 
     def supports_hard_links? : Bool
+      true
+    end
+
+    def supports_exclusive_create? : Bool
       true
     end
   end
