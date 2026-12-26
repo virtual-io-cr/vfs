@@ -19,13 +19,13 @@ module VFS
     def resize(from : Int64, to : Int64) : Nil
       return release(from - to) if to <= from
       if (max = @max_file_size) && to > max
-        raise IO::Error.new("File size quota exceeded (max #{max} bytes)")
+        raise IO::Error.from_os_error("File size quota exceeded (max #{max} bytes)", Errno::EFBIG)
       end
-      raise IO::Error.new("File too large") if to > Int32::MAX
+      raise IO::Error.from_os_error("File too large", Errno::EFBIG) if to > Int32::MAX
       total = @total.get
       loop do
         if (max = @max_total_bytes) && total + to - from > max
-          raise IO::Error.new("Memory filesystem total size quota exceeded (max #{max} bytes)")
+          raise IO::Error.from_os_error("Memory filesystem total size quota exceeded (max #{max} bytes)", Errno::ENOSPC)
         end
         total, changed = @total.compare_and_set(total, total + to - from)
         return if changed
@@ -88,7 +88,7 @@ module VFS
       @lock.write do
         start = position || @size.to_i64
         next start if slice.empty?
-        raise IO::Error.new("File too large") if start > Int32::MAX
+        raise IO::Error.from_os_error("File too large", Errno::EFBIG) if start > Int32::MAX
         finish = start + slice.size
         resize(finish) if finish > @size
         slice.copy_to(@content[start, slice.size])

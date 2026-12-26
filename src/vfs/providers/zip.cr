@@ -161,7 +161,7 @@ module VFS
     # :nodoc:
     protected def store_pending_file(path : String, content : Bytes)
       if (max_f = @max_file_size) && content.size.to_i64 > max_f
-        raise IO::Error.new("File size quota exceeded (max #{max_f} bytes)")
+        raise IO::Error.from_os_error("File size quota exceeded (max #{max_f} bytes)", Errno::EFBIG)
       end
 
       should_flush = false
@@ -176,7 +176,7 @@ module VFS
             total += e.uncompressed_size.to_i64
           end
           if total > max_t
-            raise IO::Error.new("Zip total size quota exceeded (max #{max_t} bytes)")
+            raise IO::Error.from_os_error("Zip total size quota exceeded (max #{max_t} bytes)", Errno::ENOSPC)
           end
         end
 
@@ -223,7 +223,7 @@ module VFS
         if max_f = @provider.max_file_size
           projected = Math.max(@buffer.size.to_i64, @buffer.pos.to_i64 + slice.size.to_i64)
           if projected > max_f
-            raise IO::Error.new("File size quota exceeded (max #{max_f} bytes)")
+            raise IO::Error.from_os_error("File size quota exceeded (max #{max_f} bytes)", Errno::EFBIG)
           end
         end
         @buffer.write(slice)

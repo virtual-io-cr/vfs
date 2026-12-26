@@ -46,6 +46,15 @@ describe VFS::MemoryProvider do
         vfs.file.write("/c.txt", "c")
       end
     end
+
+    it "says which limit it was as the operating system does" do
+      vfs = VFS.memory(max_file_size: 10_i64, max_total_bytes: 16_i64, max_entries: 3)
+      expect_raises(IO::Error) { vfs.file.write("/a", "01234567890") }.os_error.should eq(Errno::EFBIG)
+      vfs.file.write("/a", "0123456789")
+      expect_raises(IO::Error) { vfs.file.write("/b", "0123456789") }.os_error.should eq(Errno::ENOSPC)
+      vfs.file.write("/b", "")
+      expect_raises(IO::Error) { vfs.file.write("/c", "") }.os_error.should eq(Errno::ENOSPC)
+    end
   end
 
   describe "quotas and open handles" do
