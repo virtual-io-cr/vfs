@@ -414,7 +414,7 @@ module VFS
       if max = @max_entries
         current = @files.size + @symlinks.size + @dirs.size
         if current + adding > max
-          raise IO::Error.new("Memory filesystem entry quota exceeded (max #{max} entries)")
+          raise IO::Error.from_os_error("Memory filesystem entry quota exceeded (max #{max} entries)", Errno::ENOSPC)
         end
       end
     end
